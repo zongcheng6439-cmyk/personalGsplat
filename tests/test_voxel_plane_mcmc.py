@@ -65,21 +65,22 @@ class VoxelPlaneMCMCTest(unittest.TestCase):
         torch.testing.assert_close(params["means"][0], torch.tensor([0.3, 0.0, 0.02]))
         torch.testing.assert_close(params["means"][1], torch.tensor([2.5, 0.0, 0.0]))
 
-    def test_plane_slab_reflects_only_excess_normal_offset(self):
+    def test_plane_slab_projects_excess_normal_offset(self):
         strategy = VoxelPlaneMCMCStrategy(
             limit_anchor_distance=False, plane_normal_tolerance=0.03
         )
-        params = {"means": torch.tensor([[0.3, 0.0, 0.04]])}
+        params = {"means": torch.tensor([[0.3, 0.0, 0.04], [0.3, 0.0, -0.65]])}
         state = {
             "anchor_xyz": torch.zeros(1, 3),
             "anchor_normals": torch.tensor([[0.0, 0.0, 1.0]]),
             "anchor_is_plane": torch.tensor([True]),
-            "anchor_ids": torch.tensor([0]),
+            "anchor_ids": torch.tensor([0, 0]),
         }
-        strategy._constrain_surface_anchored_gs(params, state, torch.tensor([0]))
-        torch.testing.assert_close(params["means"][0], torch.tensor([0.3, 0.0, 0.02]))
+        strategy._constrain_surface_anchored_gs(params, state, torch.tensor([0, 1]))
+        torch.testing.assert_close(params["means"][0], torch.tensor([0.3, 0.0, 0.03]))
+        torch.testing.assert_close(params["means"][1], torch.tensor([0.3, 0.0, -0.03]))
 
-    def test_optional_anchor_distance_uses_reflection(self):
+    def test_optional_anchor_distance_uses_projection(self):
         strategy = VoxelPlaneMCMCStrategy(
             limit_anchor_distance=True, anchor_max_distance=1.0
         )
@@ -91,7 +92,26 @@ class VoxelPlaneMCMCTest(unittest.TestCase):
             "anchor_ids": torch.tensor([0]),
         }
         strategy._constrain_surface_anchored_gs(params, state, torch.tensor([0]))
-        torch.testing.assert_close(params["means"][0], torch.tensor([0.5, 0.0, 0.0]))
+        torch.testing.assert_close(params["means"][0], torch.tensor([1.0, 0.0, 0.0]))
+
+    def test_planar_shape_uses_shortest_axis_as_normal(self):
+        strategy = VoxelPlaneMCMCStrategy()
+        strategy.plane_s3_max = 0.01
+        # Identity rotation; axis 0 is the thinnest, so x must align to +z.
+        params = {
+            "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+            "scales": torch.tensor([[0.02, 0.05, 0.08]]).log(),
+        }
+        state = {
+            "anchor_ids": torch.tensor([0]),
+            "anchor_is_plane": torch.tensor([True]),
+            "anchor_normals": torch.tensor([[0.0, 0.0, 1.0]]),
+        }
+        strategy._constrain_planar_shape(params, state, torch.tensor([0]))
+        rotation = normalized_quat_to_rotmat(params["quats"])[0]
+        torch.testing.assert_close(rotation[:, 0], torch.tensor([0.0, 0.0, 1.0]))
+        self.assertLessEqual(params["scales"][0, 0].exp().item(), 0.01 + 1e-6)
+        torch.testing.assert_close(params["scales"][0, 2].exp(), torch.tensor(0.08))
 
     def test_initial_short_axis_aligns_with_plane_normal(self):
         strategy = VoxelPlaneMCMCStrategy(

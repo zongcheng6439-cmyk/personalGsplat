@@ -655,7 +655,11 @@ class CityGSPartitioning(Partitioning):
                                                  
                     opacities = opacity_org.clone()  # recover opacity
                     # 8. 如果变化很大 → 说明这个高斯块对画面有贡献
-                    loss = 1.0 - ssim(img_masked_gs, img_org_gs)
+                    # ssim() expects [B, C, H, W]; rasterization returns [B, H, W, C].
+                    loss = 1.0 - ssim(
+                        img_masked_gs.permute(0, 3, 1, 2),
+                        img_org_gs.permute(0, 3, 1, 2),
+                    )
                     if loss > content_threshold:
                         visibility[block_id, idx] = True                    
                         # import cv2 

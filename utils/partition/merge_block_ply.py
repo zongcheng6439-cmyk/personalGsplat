@@ -1,5 +1,6 @@
 import os
 import argparse
+import json
 import torch
 import glob 
 import re
@@ -100,7 +101,22 @@ def search_load_file(model_path: str) -> str:
     # if a directory path is provided, auto search checkpoint or ply
     if os.path.isdir(model_path) is False:
         return model_path
-    
+
+    # A block launched by train_all_partitions.py records its own length; use
+    # that PLY so a longer stale run in the same directory is never merged.
+    info_path = os.path.join(model_path, "block_training_info.json")
+    if os.path.isfile(info_path):
+        with open(info_path, "r", encoding="utf-8") as file:
+            info = json.load(file)
+        if info.get("status") != "SUCCESS":
+            raise RuntimeError(f"{info_path} status is {info.get('status')}, not SUCCESS")
+        for step in (info["max_steps"], info["max_steps"] - 1):
+            path = os.path.join(model_path, "ply", f"gsplat_point_cloud_{step}.ply")
+            if os.path.isfile(path):
+                return path
+        raise FileNotFoundError(f"No final PLY for max_steps={info['max_steps']} in {model_path}")
+    print(f"[WARN] {info_path} not found, falling back to the largest-step PLY")
+
     # not a checkpoint can be found, search point cloud
     load_from = None
     latest_step = -1
@@ -190,6 +206,22 @@ print("Loading and merging all block Gaussians...")
 
 partition_ids = torch.as_tensor(partitions['partition_coordinates']['id'], dtype=torch.long)
 
+
+def block_ownership_mask(block_id: int, coordinates: torch.Tensor) -> torch.Tensor:
+    """Half-open [min, max) cells; outer cells extend to infinity.
+
+    Every xy belongs to exactly one block, including Gaussians that grew
+    outside the coarse-point extent used to place the outer grid lines.
+    """
+    xy_min = partition_bounding_boxes.min[block_id].to(coordinates.dtype).clone()
+    xy_max = partition_bounding_boxes.max[block_id].to(coordinates.dtype).clone()
+    first = partition_ids[block_id] == partition_ids.min(dim=0).values
+    last = partition_ids[block_id] == partition_ids.max(dim=0).values
+    xy_min[first] = -torch.inf
+    xy_max[last] = torch.inf
+    return torch.all((coordinates >= xy_min) & (coordinates < xy_max), dim=-1)
+
+
 for pc_path in tqdm(checkpoint_files, desc="Loading blocks"):
     # print(f"pc path: {pc_path}")
     result_name = pc_path.split('/')[-3] # 000_001  2 
@@ -211,10 +243,7 @@ for pc_path in tqdm(checkpoint_files, desc="Loading blocks"):
         selection_xyz = torch.cat([xyz_contract, selection_xyz[:, 2:]], dim=1)
 
 
-    mask = CityGSPartitioning.is_in_bounding_boxes(
-        bounding_boxes=partition_bounding_boxes,
-        coordinates=selection_xyz[:, :2],
-    )[block_id]
+    mask = block_ownership_mask(block_id, selection_xyz[:, :2])
     mask = mask.detach().cpu().numpy()
 
     # The transformed coordinates are used only for block selection. Keep the

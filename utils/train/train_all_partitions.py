@@ -324,6 +324,15 @@ def completed_block_ply(result_dir: Path, max_steps: int) -> Path | None:
     return None
 
 
+def previous_run_matches(result_dir: Path, command: List[str]) -> bool:
+    """A finished block is reused only if it succeeded with the same command."""
+    info_file = result_dir / "block_training_info.json"
+    if not info_file.is_file():
+        return False
+    info = json.loads(info_file.read_text(encoding="utf-8"))
+    return info.get("status") == "SUCCESS" and info.get("command") == command
+
+
 def skipped_block_result(
     task: BlockTask, args, result_dir: Path, max_steps: int
 ) -> BlockResult:
@@ -678,6 +687,13 @@ def main() -> int:
         if final_ply is None:
             pending.append(task)
             continue
+        command, _ = build_command(task, args, result_dir)
+        if not previous_run_matches(result_dir, command):
+            raise RuntimeError(
+                f"{final_ply} exists but block_training_info.json does not record a "
+                f"successful run with the current command. Use a new --result-dir "
+                f"or remove {result_dir} to retrain block {task.name}."
+            )
         args.progress.write(
             f"[SKIP] block={task.name} already reached "
             f"max_steps={max_steps:,}: {final_ply}"

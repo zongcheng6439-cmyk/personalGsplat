@@ -71,7 +71,7 @@ from nerfview import apply_float_colormap
 from gsplat.distributed import cli
 from opacity_regularization import opacity_entropy_loss
 from gsplat.strategy.plane_mcmc import PlaneMCMCStrategy
-from gsplat.strategy.voxel_plane_mcmc import VoxelPlaneMCMCStrategy
+from gsplat.strategy.voxel_plane_mcmc import VoxelPlaneMCMCStrategy, shortest_axis
 from gsplat.utils import normalized_quat_to_rotmat
 import simple_trainer_texture as base
 
@@ -543,17 +543,19 @@ class Runner(base.Runner):
             self._geometry_loss_values["anchor_scale"] = 0.0
 
         # All GSs retain the per-axis size limit above. Only planar
-        # anchors define an oriented third axis that should be kept thin.
+        # anchors define an oriented normal (shortest) axis that should be kept thin.
         plane_ids = torch.where(self.strategy_state["anchor_is_plane"][anchor_ids])[0]
         self._geometry_loss_values["plane_scale"] = 0.0
         if self.cfg.plane_scale_lambda > 0 and plane_ids.numel():
+            plane_axis = scales.detach()[plane_ids].argmin(-1)
             plane_excess = F.relu(
-                scales.detach()[plane_ids, 2] - math.log(self.cfg.plane_s3_max)
+                scales.detach()[plane_ids, plane_axis]
+                - math.log(self.cfg.plane_s3_max)
             )
             self._geometry_loss_values["plane_scale"] = (
                 plane_excess.square().mean().item()
             )
-            scales.grad[plane_ids, 2] += (
+            scales.grad[plane_ids, plane_axis] += (
                 2.0
                 * self.cfg.plane_scale_lambda
                 * plane_excess
@@ -573,7 +575,7 @@ class Runner(base.Runner):
         with torch.enable_grad():
             local_quats = quats.detach()[ids].requires_grad_(True)
             rotation = normalized_quat_to_rotmat(F.normalize(local_quats, dim=-1))
-            normal = rotation[:, :, 2]
+            normal = shortest_axis(rotation, self.splats["scales"].detach()[ids])[1]
             dot = (normal * target).sum(-1, keepdim=True)
             target = torch.where(dot.detach() < 0, -target, target)
             normal_loss = (normal - target).abs().mean()

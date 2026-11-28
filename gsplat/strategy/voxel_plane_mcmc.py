@@ -52,6 +52,19 @@ def read_voxel_plane_ply(path: str | Path):
     return xyz, match_xyz, normals, is_plane
 
 
+def shortest_axis(rotation: Tensor, scales: Tensor) -> tuple[Tensor, Tensor]:
+    """Return (axis index, unit axis vector) of the smallest scale.
+
+    This is the GS normal used by every plane term (anchor normal, slab shape,
+    KNN consensus, PGSR), so all of them push the same axis toward the plane.
+    rotation: [N, 3, 3], scales: [N, 3] (log or linear, argmin is the same).
+    Ties go to the last axis, so isotropic GSs keep the historical axis 2.
+    """
+    axis = 2 - scales.flip(-1).argmin(-1)
+    normal = rotation.gather(2, axis[:, None, None].expand(-1, 3, 1)).squeeze(2)
+    return axis, normal
+
+
 @dataclass
 class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     """Texture MCMC with GeoGaussian-style planar voxel anchors.
@@ -59,7 +72,7 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     Initial GSs are matched once to voxel anchors. New and relocated GSs inherit
     the donor anchor. Planar initialization, add/relocate and active noise stay
     inside a finite slab around the plane; ordinary optimizer updates stay free.
-    Radial reflection keeps every constrained GS near its inherited anchor.
+    Radial projection keeps every constrained GS near its inherited anchor.
     """
 
     plane_anchor_ply: str | None = None
@@ -338,26 +351,20 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
         planar = state["anchor_is_plane"][anchor_ids]
         offset = params["means"][indices] - centers
 
-        # Allow a finite slab around the LiDAR plane. Only an active GS that
-        # crosses the slab boundary is reflected; in-range offsets are untouched.
+        # Keep a finite slab around the LiDAR plane. An active GS that leaves
+        # the slab is projected back onto its boundary; in-range offsets are
+        # untouched. Projection keeps the GS close to where the optimizer put it.
         plane_offset = offset[planar]
         plane_normal = normals[planar]
         signed = (plane_offset * plane_normal).sum(-1, keepdim=True)
         half_width = self.plane_normal_tolerance
-        phase = (signed + half_width).remainder(4.0 * half_width)
-        bounded = torch.where(
-            phase <= 2.0 * half_width,
-            phase - half_width,
-            3.0 * half_width - phase,
-        )
+        bounded = signed.clamp(-half_width, half_width)
         offset[planar] = plane_offset + (bounded - signed) * plane_normal
 
         if self.limit_anchor_distance:
             distance = offset.norm(dim=-1, keepdim=True)
-            period = 2.0 * self.anchor_max_distance
-            reflected = distance.remainder(period)
-            reflected = torch.minimum(reflected, period - reflected)
-            offset *= reflected / distance.clamp_min(1e-12)
+            bounded = distance.clamp_max(self.anchor_max_distance)
+            offset *= bounded / distance.clamp_min(1e-12)
         params["means"][indices] = centers + offset
 
     @torch.no_grad()
@@ -376,7 +383,9 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
 
         target = state["anchor_normals"][state["anchor_ids"][indices]]
         quats = F.normalize(params["quats"][indices], dim=-1)
-        current = normalized_quat_to_rotmat(quats)[:, :, 2]
+        axis, current = shortest_axis(
+            normalized_quat_to_rotmat(quats), params["scales"][indices]
+        )
         target = torch.where(
             (current * target).sum(-1, keepdim=True) < 0, -target, target
         )
@@ -399,7 +408,7 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             ),
             dim=-1,
         )
-        params["scales"][indices, 2] = params["scales"][indices, 2].clamp_max(
+        params["scales"][indices, axis] = params["scales"][indices, axis].clamp_max(
             math.log(self.plane_s3_max)
         )
 
@@ -429,11 +438,11 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
 
         means = params["means"][indices].detach().float().cpu().numpy()
         quats = F.normalize(params["quats"][indices], dim=-1)
-        normals = normalized_quat_to_rotmat(
-            quats
-        )[:, :, 2].detach().float().cpu().numpy()
+        scales = params["scales"][indices]
+        normals = shortest_axis(normalized_quat_to_rotmat(quats), scales)[1]
+        normals = normals.detach().float().cpu().numpy()
         quats = quats.detach().float().cpu().numpy()
-        scales = params["scales"][indices].detach().float().cpu().numpy()
+        scales = scales.detach().float().cpu().numpy()
         opacity = params["opacities"][indices].flatten()
         opacity = opacity.detach().float().cpu().numpy()
         if "sh0" in params:
