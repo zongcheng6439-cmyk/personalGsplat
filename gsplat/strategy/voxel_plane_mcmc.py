@@ -87,6 +87,11 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     plane_debug_dir: str | None = None
     plane_debug_anchor_count: int = 100
     plane_s3_max: float = field(default=0.001, init=False, repr=False)
+    # Free-space handling: GSs farther than free_space_dist from every point of
+    # free_space_ply (LiDAR + SfM) sit in space the LiDAR saw through. They are
+    # flagged in state["free_space_off"] for the trainer's opacity loss.
+    free_space_ply: str | None = None
+    free_space_dist: float = 0.15
 
     def initialize_state(self) -> Dict[str, Any]:
         state = super().initialize_state()
@@ -101,6 +106,11 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             plane_gs_ids=None,
             visible_gs_ids=None,
             plane_loss_step=-1,
+            free_space_keys=None,
+            free_space_lo=None,
+            free_space_size=None,
+            free_space_strides=None,
+            free_space_off=None,
         )
         return state
 
@@ -120,6 +130,8 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             raise ValueError("plane_knn must be at least 2")
         if self.plane_debug_anchor_count <= 0:
             raise ValueError("plane_debug_anchor_count must be positive")
+        if self.free_space_dist <= 0:
+            raise ValueError("free_space_dist must be positive")
 
     @torch.no_grad()
     def set_surface_anchors(self, state: Dict[str, Any], means: Tensor) -> None:
@@ -256,12 +268,83 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             "initial_tangent_scale",
             "plane_gs_ids",
             "visible_gs_ids",
+            # scene-wide occupancy grid, not per-GS
+            "free_space_keys",
+            "free_space_lo",
+            "free_space_size",
+            "free_space_strides",
         }
         return {
             key: value
             for key, value in state.items()
             if key not in excluded and isinstance(value, Tensor) and value.ndim > 0
         }
+
+    @torch.no_grad()
+    def set_free_space(self, state: Dict[str, Any], means: Tensor) -> None:
+        """Build the LiDAR/SfM occupancy grid and flag the initial off-surface GSs.
+
+        A GS is off-surface when its voxel (edge free_space_dist) and its 26
+        neighbours contain no point, i.e. it is farther than free_space_dist from
+        every point. GSs outside the point bounding box are never flagged: LiDAR
+        coverage there is unknown. 由 Runner.bind_strategy_state 调用 (train_voxel_plane_mcmc.py).
+        """
+        vertex = PlyData.read(self.free_space_ply)["vertex"]
+        points = np.stack([vertex[c] for c in ("x", "y", "z")], 1).astype(np.float64)
+        if len(points) == 0 or not np.isfinite(points).all():
+            raise ValueError(f"{self.free_space_ply}: empty or non-finite points")
+        lo = points.min(0)
+        size = np.floor((points.max(0) - lo) / self.free_space_dist).astype(np.int64) + 1
+        if int(np.prod(size.astype(object))) > 2**62:
+            raise ValueError("free-space grid too large; increase free_space_dist")
+        strides = np.array([size[1] * size[2], size[2], 1], dtype=np.int64)
+        cells = np.floor((points - lo) / self.free_space_dist).astype(np.int64)
+        keys = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    shifted = cells + (dx, dy, dz)
+                    valid = np.all((shifted >= 0) & (shifted < size), 1)
+                    keys.append(shifted[valid] @ strides)
+        device = means.device
+        state.update(
+            free_space_keys=torch.as_tensor(np.unique(np.concatenate(keys)), device=device),
+            free_space_lo=torch.as_tensor(lo, dtype=torch.float32, device=device),
+            free_space_size=torch.as_tensor(size, device=device),
+            free_space_strides=torch.as_tensor(strides, device=device),
+        )
+        print(
+            f"Free-space grid: {len(points):,} points from {self.free_space_ply}, "
+            f"voxel {self.free_space_dist} m, {len(state['free_space_keys']):,} occupied cells"
+        )
+        self._update_free_space(state, means)
+
+    @torch.no_grad()
+    def _update_free_space(
+        self, state: Dict[str, Any], means: Tensor, opacities: Tensor | None = None
+    ) -> None:
+        """Flag GSs whose voxel holds no LiDAR/SfM point (refreshed on refine steps)."""
+        keys = state.get("free_space_keys")
+        if keys is None:
+            return
+        cells = torch.floor(
+            (means.detach().float() - state["free_space_lo"]) / self.free_space_dist
+        ).long()
+        inside = torch.isfinite(cells).all(-1) & torch.all(
+            (cells >= 0) & (cells < state["free_space_size"]), -1
+        )
+        flat = (cells * state["free_space_strides"]).sum(-1)
+        index = torch.searchsorted(keys, flat).clamp_max(len(keys) - 1)
+        off = inside & (keys[index] != flat)
+        state["free_space_off"] = off
+        if self.verbose:
+            message = (
+                f"Free space: {int(off.sum()):,} GSs flagged (> {self.free_space_dist} m "
+                "from LiDAR/SfM points)"
+            )
+            if opacities is not None and off.any():
+                message += f", mean opacity {torch.sigmoid(opacities.flatten()[off]).mean():.3f}"
+            print(message)
 
     def _find_gs_knn(self, means: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return nearest GS IDs and distances, excluding each query itself."""
@@ -596,3 +679,4 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             and step % self.refine_every == 0
         ):
             self._update_gs_knn(state, params["means"])
+            self._update_free_space(state, params["means"], params["opacities"])

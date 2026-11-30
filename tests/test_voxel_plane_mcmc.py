@@ -13,7 +13,7 @@ class VoxelPlaneMCMCTest(unittest.TestCase):
     def test_gs_knn_has_eight_nonself_neighbors(self):
         strategy = VoxelPlaneMCMCStrategy(plane_knn=8)
         points = np.arange(30, dtype=np.float32).reshape(10, 3)
-        neighbors = strategy._find_gs_knn(points)
+        neighbors, _ = strategy._find_gs_knn(points)
         self.assertEqual(neighbors.shape, (10, 8))
         for index, row in enumerate(neighbors):
             self.assertNotIn(index, row)
@@ -38,8 +38,9 @@ class VoxelPlaneMCMCTest(unittest.TestCase):
 
         strategy._constrain_planar_shape(params, state, torch.tensor([0, 1]))
 
+        # The shortest axis must line up with the plane normal; its sign is free.
         normal = normalized_quat_to_rotmat(params["quats"][:1])[0, :, 2]
-        torch.testing.assert_close(normal, torch.tensor([0.0, 0.0, 1.0]))
+        torch.testing.assert_close(normal.abs(), torch.tensor([0.0, 0.0, 1.0]))
         self.assertTrue((params["scales"].exp() <= 0.1).all())
         self.assertLessEqual(params["scales"][0, 2].exp().item(), 0.01)
         torch.testing.assert_close(
@@ -174,9 +175,10 @@ class VoxelPlaneMCMCTest(unittest.TestCase):
                     [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]
                 ),
             }
-            strategy._active_step = 10
+            # Debug PLYs are only written every 3000 steps.
+            strategy._active_step = 3000
             strategy._save_plane_gs(params, state, "add")
-            path = Path(directory) / "plane_gs_000010_add.ply"
+            path = Path(directory) / "plane_gs_003000_add.ply"
             self.assertTrue(path.is_file())
             from plyfile import PlyData
 
@@ -192,6 +194,32 @@ class VoxelPlaneMCMCTest(unittest.TestCase):
             self.assertEqual(tuple(splats["means"].shape), (1, 3))
             self.assertEqual(tuple(splats["shN"].shape), (1, 15, 3))
 
+
+    def test_free_space_flags_only_gaps_inside_the_point_box(self):
+        from plyfile import PlyData, PlyElement
+
+        strategy = VoxelPlaneMCMCStrategy(free_space_dist=0.15)
+        with TemporaryDirectory() as tmp:
+            ply = Path(tmp) / "points.ply"
+            grid = np.array([[x, y, 0.0] for x in (0.0, 1.0) for y in (0.0, 1.0)])
+            data = np.zeros(len(grid), dtype=[("x", "f4"), ("y", "f4"), ("z", "f4")])
+            data["x"], data["y"], data["z"] = grid.T
+            PlyData([PlyElement.describe(data, "vertex")]).write(str(ply))
+            strategy.free_space_ply = str(ply)
+            means = torch.tensor(
+                [[0.0, 0.0, 0.0], [0.5, 0.5, 0.05], [0.0, 0.0, 0.1], [5.0, 0.0, 0.0]]
+            )
+            state = strategy.initialize_state()
+            strategy.set_free_space(state, means)
+            # on a point / in the 1 m gap / within 0.15 m of a point / outside the box
+            self.assertEqual(state["free_space_off"].tolist(), [False, True, False, False])
+            tracked = strategy._tracked_state(state)
+            self.assertIn("free_space_off", tracked)
+            self.assertNotIn("free_space_keys", tracked)
+            # a moved GS is re-evaluated on the next refresh
+            means[1] = torch.tensor([1.0, 1.0, 0.0])
+            strategy._update_free_space(state, means)
+            self.assertFalse(bool(state["free_space_off"].any()))
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,12 @@ to 0 (disabled); --opacity-entropy-stop-iter -1 keeps it on after warmup.
 This is independent of --opacity-reg, which penalizes mean opacity towards 0.
 Logs at --tb-every include raw/weighted entropy and visible opacity fractions.
 
+Optional free-space suppression (--free-space-ply: points = LiDAR + SfM): on every
+refine step, GSs farther than --free-space-dist from every point are flagged; their
+opacity gets an extra gradient free_space_opacity_lambda * a * (1 - a) so they fade,
+become MCMC donors and stop covering the surfaces behind them. GSs outside the
+point bounding box are never flagged.
+
 Enable the isolated PGSR geometry losses with ``--pgsr-loss``. Plane normals
 and camera-to-plane distances are rendered per pixel through gsplat
 ``extra_signals`` (one additional rasterization on PGSR steps), divided into
@@ -130,6 +136,10 @@ class Config(base.Config):
     opacity_entropy_warmup_steps: int = 1_000
     # Exclusive stop iteration; -1 means no scheduled stop.
     opacity_entropy_stop_iter: int = -1
+    # Free-space suppression from LiDAR/SfM occupancy (x y z PLY); None disables it.
+    free_space_ply: str | None = None
+    free_space_dist: float = 0.15
+    free_space_opacity_lambda: float = 0.1
     scale_reg: float = 0.01
     anchor_normal_lambda: float = 0.1
     knn_plane_lambda: float = 0.5
@@ -247,6 +257,17 @@ class Runner(base.Runner):
                 "pgsr_vis_count, and with_ut=False / with_eval3d=False"
             )
         cfg.strategy.plane_s3_max = cfg.plane_s3_max
+        if cfg.free_space_ply is not None:
+            free_space_path = Path(cfg.free_space_ply).expanduser()
+            if not free_space_path.is_file():
+                raise FileNotFoundError(f"pass a valid --free-space-ply: {free_space_path}")
+            if cfg.free_space_dist <= 0 or cfg.free_space_opacity_lambda < 0:
+                raise ValueError(
+                    "free_space_dist must be positive and free_space_opacity_lambda non-negative"
+                )
+            cfg.free_space_ply = str(free_space_path.resolve())
+            cfg.strategy.free_space_ply = cfg.free_space_ply
+            cfg.strategy.free_space_dist = cfg.free_space_dist
         cfg.strategy.plane_debug_dir = (
             str(Path(cfg.result_dir) / "plane_gs_after_refine")
             if cfg.save_plane_gs_after_refine
@@ -501,6 +522,22 @@ class Runner(base.Runner):
         )
         self.optimizers["scales"].register_step_pre_hook(
             self._add_anchor_scale_gradient
+        )
+        if self.cfg.free_space_ply is not None:
+            self.cfg.strategy.set_free_space(self.strategy_state, self.splats["means"])
+            self.optimizers["opacities"].register_step_pre_hook(
+                self._add_free_space_opacity_gradient
+            )
+
+    def _add_free_space_opacity_gradient(self, optimizer, args, kwargs):
+        del optimizer, args, kwargs
+        off = self.strategy_state.get("free_space_off")
+        opacities = self.splats["opacities"]
+        if off is None or opacities.grad is None:
+            return
+        alpha = torch.sigmoid(opacities.detach().view(-1))
+        opacities.grad.view(-1)[off] += (
+            self.cfg.free_space_opacity_lambda * alpha[off] * (1.0 - alpha[off])
         )
 
     def _add_anchor_scale_gradient(self, optimizer, args, kwargs):
