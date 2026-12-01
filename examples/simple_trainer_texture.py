@@ -138,6 +138,8 @@ class Config:
     result_dir: str = "results/garden"
     # Every N images there is a test image
     test_every: int = 100000
+    # Random seed (offset by local rank). 42 matches the previously hard-coded value.
+    seed: int = 42
     # Random crop size for training  (experimental)
     patch_size: Optional[int] = None
     # A global scaler that applies to the scene size related parameters
@@ -519,7 +521,7 @@ class Runner:
     def __init__(
         self, local_rank: int, world_rank, world_size: int, cfg: Config
     ) -> None:
-        set_random_seed(42 + local_rank)
+        set_random_seed(cfg.seed + local_rank)
 
         if cfg.top_k <= 0:
             raise ValueError("top_k must be positive")

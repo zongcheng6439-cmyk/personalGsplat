@@ -396,7 +396,14 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             and getattr(self, "_active_state", None) is not None
         ):
             keepers = self._active_state["anchor_keeper_ids"]
-            dead[keepers[keepers >= 0]] = False
+            keepers = keepers[keepers >= 0]
+            free_space_off = self._active_state.get("free_space_off")
+            if free_space_off is None:
+                dead[keepers] = False
+            else:
+                # Surface keepers remain protected. Keepers in free space
+                # must be eligible for relocation.
+                dead[keepers[~free_space_off[keepers]]] = False
         return dead
 
     @torch.no_grad()
