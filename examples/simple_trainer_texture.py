@@ -1683,6 +1683,10 @@ class Runner:
             ellipse_time += max(time.time() - tic, 1e-10)
 
             colors = torch.clamp(colors, 0.0, 1.0)
+            if masks is not None:
+                # render() already zeroes the prediction outside the mask; zero the target too so
+                # val metrics use the same masked protocol as eval_diagnostic_views.
+                pixels = torch.where(masks[..., None], pixels, torch.zeros_like(pixels))
             canvas_list = [pixels, colors]
 
             if world_rank == 0:
