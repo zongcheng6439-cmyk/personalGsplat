@@ -92,6 +92,38 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     # flagged in state["free_space_off"] for the trainer's opacity loss.
     free_space_ply: str | None = None
     free_space_dist: float = 0.15
+    # Texture-adaptive refinement; 0 disables it.
+    # texture_scale_max: in-plane scale cap (m) for GSs whose texture score is
+    # in the top texture_quantile (state["gs_texture"] >= 1); others keep the
+    # voxel-sized cap.
+    texture_scale_max: float = 0.0
+    # Also cap GSs whose anchor voxel lies within this many voxels (26-neighbour
+    # rings) of a voxel holding a high-texture GS, so the background around
+    # strokes cannot cover them with large opaque discs. 0 disables it.
+    texture_dilate_voxels: int = 0
+    # Divide donor weights by (GSs in the donor's anchor voxel) ** this power,
+    # so crowded voxels stop absorbing relocations. 0 disables it.
+    donor_voxel_balance: float = 0.0
+    # In-plane minor-axis scale cap (m) for high-texture GSs so strokes can form
+    # elongated ribbons (major <= texture_scale_max, minor <= texture_minor_scale_max).
+    # 0 disables per-axis distinction and caps all axes by texture_scale_max.
+    texture_minor_scale_max: float = 0.0
+    # Relocated/added GSs are placed along the donor's longest axis (in-plane
+    # for planar GSs) instead of on top of it, and both donor and copy shrink
+    # their two largest axes by this factor (3DGS split uses 1/1.6). 1 disables.
+    split_tangent_scale: float = 1.0
+    # Symmetrically offset donor and copy along the longest axis using pre-relocation
+    # scales and shrink ONLY the longest axis, avoiding bead-like double shrinking.
+    split_major_only: bool = False
+    # Count only live GSs (opacity > min_opacity) in current 3D spatial voxels for
+    # donor_voxel_balance, and dilate high-texture masks using current 3D positions.
+    live_voxel_balance: bool = False
+    # High-texture GSs (state["gs_texture"] >= 1) keep their full donor weight
+    # instead of being divided by the voxel count, so strokes can pile up.
+    texture_skip_voxel_balance: bool = False
+    # Surface keepers with opacity <= keeper_min_opacity (or relocated away from
+    # their anchor) lose relocation immunity so transparent zombie keepers are freed.
+    keeper_min_opacity: float = 0.0
 
     def initialize_state(self) -> Dict[str, Any]:
         state = super().initialize_state()
@@ -111,6 +143,7 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             free_space_size=None,
             free_space_strides=None,
             free_space_off=None,
+            gs_texture=None,
         )
         return state
 
@@ -132,6 +165,18 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             raise ValueError("plane_debug_anchor_count must be positive")
         if self.free_space_dist <= 0:
             raise ValueError("free_space_dist must be positive")
+        if self.texture_scale_max < 0:
+            raise ValueError("texture_scale_max must be non-negative")
+        if self.texture_dilate_voxels < 0:
+            raise ValueError("texture_dilate_voxels must be non-negative")
+        if self.donor_voxel_balance < 0:
+            raise ValueError("donor_voxel_balance must be non-negative")
+        if self.texture_minor_scale_max < 0:
+            raise ValueError("texture_minor_scale_max must be non-negative")
+        if not 0 < self.split_tangent_scale <= 1:
+            raise ValueError("split_tangent_scale must be in (0, 1]")
+        if not 0 <= self.keeper_min_opacity < 1:
+            raise ValueError("keeper_min_opacity must be in [0, 1)")
 
     @torch.no_grad()
     def set_surface_anchors(self, state: Dict[str, Any], means: Tensor) -> None:
@@ -395,16 +440,172 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             self.keep_one_per_anchor
             and getattr(self, "_active_state", None) is not None
         ):
-            keepers = self._active_state["anchor_keeper_ids"]
-            keepers = keepers[keepers >= 0]
-            free_space_off = self._active_state.get("free_space_off")
-            if free_space_off is None:
-                dead[keepers] = False
-            else:
+            state = self._active_state
+            raw_keepers = state["anchor_keeper_ids"]
+            valid_anchor = raw_keepers >= 0
+            keepers = raw_keepers[valid_anchor]
+            keep = torch.ones_like(keepers, dtype=torch.bool)
+            free_space_off = state.get("free_space_off")
+            if free_space_off is not None:
                 # Surface keepers remain protected. Keepers in free space
                 # must be eligible for relocation.
-                dead[keepers[~free_space_off[keepers]]] = False
+                keep &= ~free_space_off[keepers]
+            if self.keeper_min_opacity > 0:
+                keep &= opacity[keepers] > self.keeper_min_opacity
+                anchor_ids = state.get("anchor_ids")
+                if anchor_ids is not None:
+                    keeper_anchors = torch.where(valid_anchor)[0]
+                    keep &= anchor_ids[keepers] == keeper_anchors
+            dead[keepers[keep]] = False
         return dead
+
+    def _donor_weights(self, params, state: Dict[str, Any]) -> Tensor:
+        weights = super()._donor_weights(params, state)
+        if self.donor_voxel_balance > 0:
+            if self.live_voxel_balance:
+                opacity = torch.sigmoid(params["opacities"].flatten())
+                alive = opacity > self.min_opacity
+                cells = torch.floor(
+                    params["means"].detach().float() / self.anchor_voxel_size
+                ).long()
+                _, inverse = torch.unique(cells, dim=0, return_inverse=True)
+                n_vox = int(inverse.max().item()) + 1 if inverse.numel() else 0
+                counts = torch.bincount(inverse[alive], minlength=n_vox)
+                denom = counts[inverse].clamp_min(1)
+            else:
+                anchor_ids = state["anchor_ids"]
+                counts = torch.bincount(
+                    anchor_ids, minlength=len(state["anchor_xyz"])
+                )
+                denom = counts[anchor_ids].clamp_min(1)
+            denom = denom.to(weights)
+            gs_texture = state.get("gs_texture")
+            if self.texture_skip_voxel_balance and gs_texture is not None:
+                n = min(len(gs_texture), len(denom))
+                denom[:n][gs_texture[:n] >= 1] = 1.0
+            weights = weights / denom.pow(self.donor_voxel_balance)
+        return weights
+
+    @torch.no_grad()
+    def _split_tangent(
+        self,
+        params,
+        dst: Tensor,
+        src: Tensor,
+        pre_means: Tensor | None = None,
+        pre_scales: Tensor | None = None,
+    ) -> Tensor:
+        """Offset along the donor's longest axis and shrink tangential scale(s)."""
+        if self.split_tangent_scale >= 1 or dst.numel() == 0:
+            return dst
+        if self.split_major_only and pre_means is not None and pre_scales is not None:
+            uniq_src, inv = torch.unique(src, return_inverse=True)
+            u_scales = pre_scales[uniq_src].exp()
+            u_rot = normalized_quat_to_rotmat(
+                F.normalize(params["quats"][uniq_src], dim=-1)
+            )
+            u_major = u_scales.argmax(-1)
+            u_dir = u_rot.gather(
+                2, u_major[:, None, None].expand(-1, 3, 1)
+            ).squeeze(2)
+            u_sigma = u_scales.gather(1, u_major[:, None])
+            signs = torch.where(
+                torch.rand_like(u_sigma) < 0.5,
+                -torch.ones_like(u_sigma),
+                torch.ones_like(u_sigma),
+            )
+            params["means"][uniq_src] = (
+                pre_means[uniq_src] - 0.5 * signs * u_sigma * u_dir
+            )
+            dup_counts = torch.bincount(inv, minlength=len(uniq_src))[inv, None]
+            jitter = torch.where(
+                dup_counts > 1,
+                (0.35 * torch.randn_like(signs[inv])).clamp(-0.35, 0.75),
+                torch.zeros_like(signs[inv]),
+            )
+            params["means"][dst] = (
+                pre_means[src]
+                + (0.5 + jitter) * signs[inv] * u_sigma[inv] * u_dir[inv]
+            )
+            u_shrink = torch.ones_like(u_scales)
+            u_shrink.scatter_(1, u_major[:, None], self.split_tangent_scale)
+            u_shrunk_log = (u_scales * u_shrink).log()
+            params["scales"][uniq_src] = u_shrunk_log
+            params["scales"][dst] = u_shrunk_log[inv]
+            return torch.cat((dst, uniq_src))
+
+        scales = params["scales"][src].exp()
+        rotation = normalized_quat_to_rotmat(F.normalize(params["quats"][src], dim=-1))
+        major = scales.argmax(-1)
+        direction = rotation.gather(2, major[:, None, None].expand(-1, 3, 1)).squeeze(2)
+        sigma = scales.gather(1, major[:, None])
+        params["means"][dst] = params["means"][src] + direction * sigma * torch.randn_like(sigma)
+        # Keep the shortest (normal) axis; shrink the other two.
+        shrink = torch.full_like(scales, self.split_tangent_scale)
+        shrink.scatter_(1, scales.argmin(-1, keepdim=True), 1.0)
+        shrunk = (scales * shrink).log()
+        params["scales"][src] = shrunk
+        params["scales"][dst] = shrunk
+        return dst
+
+    @torch.no_grad()
+    def _dilate_texture(
+        self, state: Dict[str, Any], means: Tensor | None = None
+    ) -> None:
+        """Raise gs_texture to 1 for GSs in voxels near a hot voxel."""
+        hot_gs = state["gs_texture"] >= 1
+        if not hot_gs.any():
+            return
+        r = self.texture_dilate_voxels
+        if self.live_voxel_balance and means is not None:
+            finite = torch.isfinite(means).all(-1)
+            if not (hot_gs & finite).any():
+                return
+            cells = torch.floor(
+                means.detach().float() / self.anchor_voxel_size
+            ).long()
+            hot_cells = torch.unique(cells[hot_gs & finite], dim=0)
+            steps = torch.arange(-r, r + 1, device=means.device)
+            dx, dy, dz = torch.meshgrid(steps, steps, steps, indexing="ij")
+            offsets = torch.stack((dx, dy, dz), dim=-1).reshape(-1, 3)
+            expanded = (hot_cells[:, None, :] + offsets[None, :, :]).reshape(-1, 3)
+            lo = expanded.min(0).values
+            hi = expanded.max(0).values
+            size = hi - lo + 1
+            strides = torch.stack(
+                (size[1] * size[2], size[2], torch.ones_like(size[2]))
+            )
+            exp_keys = torch.unique(((expanded - lo) * strides).sum(-1))
+            in_box = finite & (cells >= lo).all(-1) & (cells <= hi).all(-1)
+            near_gs = torch.zeros_like(hot_gs)
+            if in_box.any():
+                q_keys = ((cells[in_box] - lo) * strides).sum(-1)
+                idx = torch.searchsorted(exp_keys, q_keys).clamp_max(
+                    len(exp_keys) - 1
+                )
+                near_gs[in_box] = exp_keys[idx] == q_keys
+            state["gs_texture"][near_gs] = state["gs_texture"][near_gs].clamp_min(
+                1.0
+            )
+            return
+
+        anchor_ids = state["anchor_ids"]
+        hot = torch.zeros(
+            len(state["anchor_xyz"]), dtype=torch.bool, device=anchor_ids.device
+        )
+        hot[anchor_ids[hot_gs]] = True
+        cells = torch.floor(state["anchor_xyz"] / self.anchor_voxel_size).long()
+        cells -= cells.min(0).values - r
+        size = cells.max(0).values + r + 1
+        keys = (cells[:, 0] * size[1] + cells[:, 1]) * size[2] + cells[:, 2]
+        hot_keys = keys[hot]
+        steps = torch.arange(-r, r + 1, device=keys.device)
+        dx, dy, dz = torch.meshgrid(steps, steps, steps, indexing="ij")
+        offsets = ((dx * size[1] + dy) * size[2] + dz).flatten()
+        near = torch.unique((hot_keys[:, None] + offsets[None]).flatten())
+        hot |= torch.isin(keys, near)
+        near_gs = hot[anchor_ids]
+        state["gs_texture"][near_gs] = state["gs_texture"][near_gs].clamp_min(1.0)
 
     @torch.no_grad()
     def _inherit_surface_anchors(
@@ -414,6 +615,7 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
         source_indices: Tensor,
         append: bool = False,
     ) -> None:
+        self._last_pairs = (indices, source_indices)
         ids = state["anchor_ids"]
         inherited = ids[source_indices].clone()
         if append:
@@ -466,6 +668,32 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
         params["scales"][indices] = params["scales"][indices].clamp_max(
             math.log(self.anchor_voxel_size)
         )
+        gs_texture = state.get("gs_texture")
+        if self.texture_scale_max > 0 and gs_texture is not None:
+            # GSs added after the last snapshot have no score yet.
+            known = indices[indices < len(gs_texture)]
+            fine = known[gs_texture[known] >= 1]
+            if fine.numel():
+                log_major = math.log(
+                    min(self.texture_scale_max, self.anchor_voxel_size)
+                )
+                if self.texture_minor_scale_max > 0:
+                    log_minor = math.log(
+                        min(
+                            self.texture_minor_scale_max,
+                            self.texture_scale_max,
+                            self.anchor_voxel_size,
+                        )
+                    )
+                    fine_s = params["scales"][fine]
+                    major = fine_s.argmax(dim=-1, keepdim=True)
+                    cap = torch.full_like(fine_s, log_minor)
+                    cap.scatter_(1, major, log_major)
+                    params["scales"][fine] = torch.minimum(fine_s, cap)
+                else:
+                    params["scales"][fine] = params["scales"][fine].clamp_max(
+                        log_major
+                    )
         anchor_ids = state["anchor_ids"][indices]
         indices = indices[state["anchor_is_plane"][anchor_ids]]
         if indices.numel() == 0:
@@ -587,27 +815,39 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     def _relocate_gs(self, params, optimizers, binoms, scene=None) -> int:
         opacity = torch.sigmoid(params["opacities"].flatten())
         indices = torch.where(self._dead_mask(opacity))[0]
+        need_pre = self.split_major_only and self.split_tangent_scale < 1
+        pre_means = params["means"].detach().clone() if need_pre else None
+        pre_scales = params["scales"].detach().clone() if need_pre else None
         count = super()._relocate_gs(params, optimizers, binoms, scene)
         if count:
-            self._constrain_surface_anchored_gs(
-                params, self._active_state, indices
+            touched = self._split_tangent(
+                params, *self._last_pairs, pre_means=pre_means, pre_scales=pre_scales
             )
-            self._constrain_planar_shape(params, self._active_state, indices)
+            self._constrain_surface_anchored_gs(
+                params, self._active_state, touched
+            )
+            self._constrain_planar_shape(params, self._active_state, touched)
             self._save_plane_gs(params, self._active_state, "relocate")
         return count
 
     @torch.no_grad()
     def _add_new_gs(self, params, optimizers, binoms, scene=None) -> int:
         start = len(params["means"])
+        need_pre = self.split_major_only and self.split_tangent_scale < 1
+        pre_means = params["means"].detach().clone() if need_pre else None
+        pre_scales = params["scales"].detach().clone() if need_pre else None
         count = super()._add_new_gs(params, optimizers, binoms, scene)
         if count:
             indices = torch.arange(
                 start, start + count, device=params["means"].device
             )
-            self._constrain_surface_anchored_gs(
-                params, self._active_state, indices
+            touched = self._split_tangent(
+                params, *self._last_pairs, pre_means=pre_means, pre_scales=pre_scales
             )
-            self._constrain_planar_shape(params, self._active_state, indices)
+            self._constrain_surface_anchored_gs(
+                params, self._active_state, touched
+            )
+            self._constrain_planar_shape(params, self._active_state, touched)
             self._save_plane_gs(params, self._active_state, "add")
         return count
 
@@ -677,6 +917,20 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     def step_post_backward(
         self, params, optimizers, state, step, info, lr, scene=None
     ):
+        if (
+            self.texture_scale_max > 0
+            and step < self.refine_stop_iter
+            and step > (0 if self.live_voxel_balance else self.refine_start_iter)
+            and step % self.refine_every == 0
+        ):
+            # Snapshot before the parent consumes and zeroes the window stats.
+            # Kept per GS and appended on add; relocated GSs refresh next window.
+            n = len(params["means"])
+            state["gs_texture"] = self._texture_signal(
+                state, n, params["means"].detach()[:, 0]
+            )
+            if self.texture_dilate_voxels > 0:
+                self._dilate_texture(state, params["means"])
         super().step_post_backward(
             params, optimizers, state, step, info, lr, scene
         )

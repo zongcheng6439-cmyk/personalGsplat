@@ -221,5 +221,121 @@ class VoxelPlaneMCMCTest(unittest.TestCase):
             strategy._update_free_space(state, means)
             self.assertFalse(bool(state["free_space_off"].any()))
 
+    def test_anisotropic_texture_minor_scale_cap_preserves_ribbon_shape(self):
+        strategy = VoxelPlaneMCMCStrategy(
+            anchor_voxel_size=0.1,
+            texture_scale_max=0.045,
+            texture_minor_scale_max=0.012,
+        )
+        strategy.plane_s3_max = 0.003
+        params = {
+            "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]),
+            "scales": torch.tensor(
+                [[0.08, 0.03, 0.002], [0.08, 0.03, 0.002]]
+            ).log(),
+        }
+        state = {
+            "anchor_ids": torch.tensor([0, 0]),
+            "anchor_is_plane": torch.tensor([True]),
+            "anchor_normals": torch.tensor([[0.0, 0.0, 1.0]]),
+            "gs_texture": torch.tensor([1.5, 0.2]),
+        }
+        strategy._constrain_planar_shape(params, state, torch.tensor([0, 1]))
+        s0 = params["scales"][0].exp()
+        s1 = params["scales"][1].exp()
+        torch.testing.assert_close(s0, torch.tensor([0.045, 0.012, 0.002]))
+        torch.testing.assert_close(s1, torch.tensor([0.08, 0.03, 0.002]))
+
+    def test_keeper_min_opacity_releases_transparent_or_migrated_keepers(self):
+        strategy = VoxelPlaneMCMCStrategy(
+            min_opacity=0.02, keeper_min_opacity=0.005
+        )
+        # Anchor 0 keeper=0 (op=0.002 -> released), Anchor 1 keeper=1 (op=0.012, own anchor -> kept),
+        # Anchor 2 keeper=2 (op=0.012, migrated to anchor 0 -> released).
+        strategy._active_state = {
+            "anchor_keeper_ids": torch.tensor([0, 1, 2]),
+            "anchor_ids": torch.tensor([0, 1, 0, 2]),
+        }
+        dead = strategy._dead_mask(torch.tensor([0.002, 0.012, 0.012, 0.01]))
+        self.assertEqual(dead.tolist(), [True, False, True, True])
+
+    def test_split_major_only_offsets_symmetrically_and_preserves_minor_axis(self):
+        torch.manual_seed(0)
+        strategy = VoxelPlaneMCMCStrategy(
+            split_tangent_scale=0.625, split_major_only=True
+        )
+        pre_means = torch.tensor([[1.0, 2.0, 0.0], [9.0, 9.0, 9.0]])
+        pre_scales = torch.tensor([[0.04, 0.006, 0.001], [0.02, 0.02, 0.02]]).log()
+        params = {
+            "means": pre_means.clone(),
+            "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]),
+            # Simulate compute_relocation having shrunk all axes beforehand:
+            "scales": (pre_scales.exp() * 0.7).log(),
+        }
+        touched = strategy._split_tangent(
+            params,
+            dst=torch.tensor([1]),
+            src=torch.tensor([0]),
+            pre_means=pre_means,
+            pre_scales=pre_scales,
+        )
+        self.assertEqual(sorted(touched.tolist()), [0, 1])
+        # Midpoint of donor and copy remains at pre_means[0]; separation is 1.0 * 0.04 along X
+        midpoint = 0.5 * (params["means"][0] + params["means"][1])
+        torch.testing.assert_close(midpoint, pre_means[0])
+        sep = (params["means"][1] - params["means"][0]).abs()
+        torch.testing.assert_close(sep, torch.tensor([0.04, 0.0, 0.0]))
+        # Only major axis shrunk from pre_scales (0.04 * 0.625 = 0.025); minor (0.006) & normal (0.001) preserved!
+        expected = torch.tensor([0.025, 0.006, 0.001])
+        torch.testing.assert_close(params["scales"][0].exp(), expected)
+        torch.testing.assert_close(params["scales"][1].exp(), expected)
+
+    def test_live_voxel_balance_counts_only_alive_and_dilates_by_means(self):
+        strategy = VoxelPlaneMCMCStrategy(
+            anchor_voxel_size=0.1,
+            min_opacity=0.02,
+            donor_voxel_balance=1.0,
+            live_voxel_balance=True,
+            texture_dilate_voxels=1,
+            use_opacity_score=True,
+            opacity_weight=1.0,
+        )
+        # GS 0 & 1 sit in voxel (0,0,0), GS 1 is dead (op ~ 0.002); GS 2 drifted into voxel (1,0,0) near GS 0
+        params = {
+            "means": torch.tensor([[0.02, 0.02, 0.0], [0.03, 0.03, 0.0], [0.12, 0.02, 0.0], [5.0, 5.0, 0.0]]),
+            "opacities": torch.logit(torch.tensor([0.5, 0.002, 0.5, 0.5])),
+        }
+        state = {
+            "anchor_ids": torch.tensor([0, 0, 3, 3]),
+            "anchor_xyz": torch.zeros(4, 3),
+            "gs_texture": torch.tensor([1.5, 0.0, 0.1, 0.1]),
+        }
+        weights = strategy._donor_weights(params, state)
+        # GS 0 shares voxel (0,0,0) only with dead GS 1, so live count is 1 -> weight not halved!
+        torch.testing.assert_close(weights[0], weights[3])
+        strategy._dilate_texture(state, params["means"])
+        # GS 2 is in 26-neighbor voxel (1,0,0) by current means even though anchor_id=3; GS 3 at 5m stays 0.1
+        self.assertGreaterEqual(state["gs_texture"][2].item(), 1.0)
+        self.assertLess(state["gs_texture"][3].item(), 1.0)
+
+    def test_texture_skip_voxel_balance_keeps_full_weight_for_hot_gs(self):
+        strategy = VoxelPlaneMCMCStrategy(
+            donor_voxel_balance=1.0,
+            texture_skip_voxel_balance=True,
+            use_opacity_score=True,
+            opacity_weight=1.0,
+        )
+        # Four live GSs share anchor 0; GS 0 is high-texture, GS 1 is not.
+        params = {"opacities": torch.logit(torch.full((4,), 0.5))}
+        state = {
+            "anchor_ids": torch.zeros(4, dtype=torch.long),
+            "anchor_xyz": torch.zeros(1, 3),
+            "gs_texture": torch.tensor([1.5, 0.2, 0.2, 0.2]),
+        }
+        weights = strategy._donor_weights(params, state)
+        torch.testing.assert_close(weights[0], torch.tensor(0.5))
+        torch.testing.assert_close(weights[1], torch.tensor(0.125))
+
+
 if __name__ == "__main__":
     unittest.main()

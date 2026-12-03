@@ -224,6 +224,56 @@ s_x,s_y,s_z\le \texttt{anchor\_voxel\_size}.
 
 当前实现需要把全部 means 传到 CPU 并运行 SciPy `cKDTree`，因此百万级 GS 下，refine 事件会产生明显同步和 CPU KNN 开销。
 
+### 4.8 高纹理区域尺度上限（`texture_scale_max`）
+
+文字、车位线的笔画只有几 cm，而默认尺度上限是 1 个 voxel（0.1 m）。遮挡诊断显示，挡住文字的是贴在 LiDAR 面上（约 3 cm 内）、面内 0.1–0.2 m 的不透明大圆盘。这一项给高纹理 GS 单独设一个更小的上限：
+
+- 每次 refine 事件前（在父类清零统计之前），把本轮的 texture score 快照到 `state["gs_texture"]`。归一化方式与 donor score 相同，score ≥ 1 即位于 `texture_quantile`（默认前 10%）的 GS 被标为高纹理；
+- 若 `texture_dilate_voxels = r > 0`，再把含高纹理 GS 的 anchor voxel 向外扩 r 圈（立方邻域，r=1 即 26 邻域），落在扩张范围内的所有 GS 也标为高纹理，避免笔画周边的背景大圆盘盖住笔画；
+- 被标记的 GS：add/relocate 后的硬 clamp 上限和 5.1 的 scale loss 上限都改为 `min(texture_scale_max, s_max)`；其余 GS 保持原上限；
+- 快照之后新增的 GS 没有 score，按普通 GS 处理，到下一次 refine 再判断。
+
+`texture_scale_max=0`（默认）时完全关闭，行为与旧版本一致。donor 抽样仍按 3.1 的 texture × absgrad 权重进行，这一项只改尺度上限，不改抽样。
+
+lutu `parking01_section` 的实验（15k 步，1/8 留出视图，种子 42，同一组 199 万初始点）：
+
+| 组 | 配置差异 | 留出 PSNR / SSIM / LPIPS | 高频诊断 PSNR / LPIPS | opacity 中位 |
+|---|---|---|---|---:|
+| H1 | `opacity_reg 0`、`min_opacity 0.005`，无纹理上限 | 29.37 / 0.815 / 0.439 | 28.91 / 0.394 | 0.993 |
+| H1c | `opacity_reg 0.001`、`min_opacity 0.02` + `texture_scale_max 0.02`（另含一个已删除的 relocate 保底 5%） | 29.72 / 0.820 / 0.428 | 29.82 / 0.370 | 0.030 |
+| H1e | H1c 去掉保底 + `texture_dilate_voxels 1` | 29.65 / 0.819 / 0.424 | 29.66 / 0.366 | 0.044 |
+| 参考 E | 原 E_freespace 配置，30k 步 | 29.93 / 0.821 / 0.424 | 30.22 / 0.364 | 1.000 |
+
+- H1 的 relocate 几乎停摆：`min_opacity 0.005` 加上 `opacity_reg 0`，很少有 GS 被判死，15k 步累计只 relocate 了 5705 个（E 为 806 万）。H1 到 H1c 的提升，一部分来自恢复 relocate，不能全部算在尺度上限上。
+- 加上纹理上限后，高斯从"少量不透明"变成"大量半透明"：opacity 中位从 0.99 降到 0.03–0.04，接近竞品的 0.067。
+- H1e 的周边扩张让所有窗口"表面前累计不透明度"下降约 0.02–0.05，招牌处 1.8 m 的不透明巨型 GS 消失（最大 0.5 m），自由空间漂浮物份额从 23% 降到 10%。但部分墙面窗口里挡字的 GS 反而变大到 0.2–0.4 m：GS 总数没变（cap 小于初始点数，`Added 0`），周边被压小后要靠更远的 GS 拉大来补空，而 5.1 只是软约束，压不住。下一步要配合提高 cap，或者每次 refine 时做硬 clamp。
+
+### 4.9 长条高斯、活跃体素平衡与 keeper 释放（H1i / H1j）
+
+H1f（体素平衡 + 切向分裂）之后的诊断：41% 的 GS opacity ≤ 0.005，大部分是永不 relocate 的透明 keeper；面内长宽比中位数只有 1.23（圆珠）；招牌窗口挡字的 GS 最大 0.91 m；5.1 的软损失被除以超限轴总数（约 15 万）稀释，压不住大圆盘。以下开关默认全部关闭。
+
+| 开关 | 作用 |
+|---|---|
+| `strategy.texture_minor_scale_max` | 高纹理 GS 分轴限尺度：最长轴 ≤ `texture_scale_max`，其余轴 ≤ 本值，允许顺笔画的长条 |
+| `hard_scale_cap`（训练器） | 每次 scales 优化器 step 后，对全部 GS 按 5.1 的分轴上限硬截断，平面 GS 的最短轴再截到 `plane_s3_max` |
+| `strategy.split_major_only` | 切向分裂改用 relocation 前的尺度（避免和 `compute_relocation` 重复缩小），只缩最长轴，donor 与新 GS 沿最长轴 ±0.5σ 对称错开 |
+| `strategy.live_voxel_balance` | 体素平衡只数 opacity > `min_opacity` 的 GS，体素按当前 means 计算；4.8 的周边扩张也改按当前 means |
+| `strategy.texture_skip_voxel_balance` | `gs_texture ≥ 1` 的 GS（含扩张后的邻域）不除以体素计数，让笔画能堆密 |
+| `strategy.keeper_min_opacity` | opacity ≤ 本值、或已不在自己锚点上的 keeper 不再豁免 relocate |
+
+lutu `parking01_section`（15k 步，1/8 留出，种子 42，199 万初始点，cap 100 万因此全程 `Added 0`）：
+
+| 组 | 配置差异 | 留出 PSNR / SSIM / LPIPS | 高频诊断 PSNR / LPIPS | 墙面冻结窗口 PSNR / LPIPS |
+|---|---|---|---|---|
+| H1f | H1e + `donor_voxel_balance 0.5` + `split_tangent_scale 0.625` | 29.56 / 0.818 / 0.419 | 29.55 / 0.360 | 25.94 / 0.284 |
+| H1i | H1f + 分轴上限 4.5 / 1.2 cm + `hard_scale_cap`、`anchor_scale_max_ratio 0.55` + `split_major_only` + `live_voxel_balance` + `keeper_min_opacity 0.005` + `means_lr 4.8e-5`、`plane_normal_step_ratio 0.33` | 29.41 / 0.816 / 0.414 | 29.53 / 0.352 | 27.31 / 0.291 |
+| H1j | H1i + `texture_skip_voxel_balance` | 29.42 / 0.816 / 0.414 | 29.57 / 0.352 | 27.55 / 0.282 |
+| 竞品 GSMetadata | — | — | — | 28.11 / 0.284 |
+
+- H1i：长轴 > 6 cm 的 GS 从 13.2 万个降到 0，墙面和招牌窗口挡字的最大 GS 从 0.31 / 0.91 m 降到 0.055 m；opacity ≤ 0.005 的 GS 从 41.0% 降到 3.2%，有效 GS（opacity > 0.02）从 106 万增加到 179 万；有效 GS 长宽比中位数从 1.42 升到 2.13。
+- H1j：每个 0.1 m 体素内有效 GS 的 p99 从 31 升到 51，最大值从 105 升到 390，说明 GS 开始往文字体素集中。竞品同区域是 p99 72、最大 7795，有效 GS 812 万（我们约 155 万）。
+- 两组的表面前累计不透明度（遮挡诊断）和 H1f 基本相同，约 0.35–0.43。总数被 cap 卡住，下一步要提高 cap。
+
 ## 5. Voxel Plane 额外几何损失
 
 这些损失没有写进 MCMC strategy，而是由 `train_voxel_plane_mcmc.py` 在 optimizer 的 `step_pre_hook` 中把梯度直接叠加到已有梯度。终端打印的是未乘 lambda 的损失值；它们不会出现在主 `loss.item()` 或 TensorBoard 的总 loss 中。
@@ -241,7 +291,7 @@ s_{max}=\texttt{anchor\_scale\_max\_ratio}\times
 
 则惩罚 log-scale 超限量的平方。只对超限轴求平均，不被正常 GS 稀释。`large_scale_gs` 输出至少一个轴超限的 GS 数量。
 
-该软损失作用于所有 GS；add/relocate 后的 scale clamp 是对应的即时硬限制。
+该软损失作用于所有 GS；add/relocate 后的 scale clamp 是对应的即时硬限制。开启 4.8 时，高纹理 GS 的 \(s_{max}\) 换成 `min(texture_scale_max, s_max)`。
 
 ### 5.2 plane S3 thickness loss
 
@@ -320,6 +370,15 @@ L_{knn\_plane}=\operatorname{mean}
 | `knn_normal_lambda` | `1.0` | KNN 法向梯度权重 |
 | `plane_scale_lambda` | `0.01` | 平面第三轴超限梯度权重 |
 | `anchor_scale_lambda` | `0.02` | 所有 GS 大轴超限梯度权重 |
+| `strategy.texture_scale_max` | `0`（关闭） | 高纹理 GS 的尺度上限（m），见 4.8；lutu 实验用 `0.02` |
+| `strategy.texture_dilate_voxels` | `0`（关闭） | 高纹理标记向外扩的 voxel 圈数，见 4.8 |
+| `strategy.texture_minor_scale_max` | `0`（关闭） | 高纹理 GS 非最长轴的上限（m），见 4.9；lutu 用 `0.012` |
+| `strategy.split_major_only` | `False` | 只缩最长轴的对称切向分裂，见 4.9 |
+| `strategy.live_voxel_balance` | `False` | 按当前位置统计活跃 GS 的体素平衡，见 4.9 |
+| `strategy.texture_skip_voxel_balance` | `False` | 高纹理 GS 不参与体素平衡，见 4.9 |
+| `strategy.keeper_min_opacity` | `0`（关闭） | 低于该 opacity 的 keeper 可被 relocate，见 4.9；lutu 用 `0.005` |
+| `hard_scale_cap` | `False` | 每步对全部 GS 硬截断尺度，见 4.9 |
+| `plane_normal_step_ratio` | `1.0` | 平面 GS 法向步长缩放，只加快面内移动；lutu 配 `means_lr 4.8e-5` 用 `0.33` |
 
 其中 `active_noise_steps=1000000` 不等于每步移动所有 GS：仍必须是 add/relocate 后的 active GS，并且当前图像可见。`noise_injection_stop_iter=-1` 表示训练期间不主动停止这套 active-visible noise。
 
@@ -336,7 +395,7 @@ L_{knn\_plane}=\operatorname{mean}
        scales: 全局大 scale + plane S3 梯度
   -> optimizer.step()
   -> Texture MCMC 累计 grad/texture/FastGS 状态
-  -> 到 refine 事件时：relocate -> add
+  -> 到 refine 事件时：快照 texture score（可选 voxel 扩张，4.8）-> relocate -> add
        -> 继承 donor anchor ID
        -> 目标位置反射约束
        -> 目标 scale/quaternion 硬修正

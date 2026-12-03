@@ -148,6 +148,13 @@ class Config(base.Config):
     plane_scale_lambda: float = 0.01
     anchor_scale_max_ratio: float = 2.0
     anchor_scale_lambda: float = 0.02
+    # Enforce per-GS/per-axis scale upper bounds directly after each scales
+    # optimizer step so weak soft-loss gradients cannot let discs blow up.
+    hard_scale_cap: bool = False
+    # Scale the along-normal part of each optimizer step of planar-anchor GSs
+    # by this ratio, so a larger means_lr only speeds up in-plane motion
+    # (e.g. --means-lr 1e-4 with 0.16 keeps the normal step near 1.6e-5). 1 disables.
+    plane_normal_step_ratio: float = 1.0
     save_plane_gs_after_refine: bool = False
 
     # Optional PGSR block. Renders per-pixel plane parameters (shortest-axis
@@ -224,6 +231,8 @@ class Runner(base.Runner):
             cfg.anchor_scale_lambda,
         ) < 0:
             raise ValueError("plane loss weights must be non-negative")
+        if not 0 < cfg.plane_normal_step_ratio <= 1:
+            raise ValueError("plane_normal_step_ratio must be in (0, 1]")
         if min(cfg.plane_s3_max, cfg.anchor_scale_max_ratio) <= 0:
             raise ValueError("scale limits must be positive")
         if cfg.pgsr_loss and (
@@ -523,6 +532,13 @@ class Runner(base.Runner):
         self.optimizers["scales"].register_step_pre_hook(
             self._add_anchor_scale_gradient
         )
+        if self.cfg.hard_scale_cap:
+            self.optimizers["scales"].register_step_post_hook(
+                self._clamp_scales_post_step
+            )
+        if self.cfg.plane_normal_step_ratio < 1:
+            self.optimizers["means"].register_step_pre_hook(self._save_means)
+            self.optimizers["means"].register_step_post_hook(self._damp_normal_step)
         if self.cfg.free_space_ply is not None:
             self.cfg.strategy.set_free_space(self.strategy_state, self.splats["means"])
             self.optimizers["opacities"].register_step_pre_hook(
@@ -539,6 +555,66 @@ class Runner(base.Runner):
         opacities.grad.view(-1)[off] += (
             self.cfg.free_space_opacity_lambda * alpha[off] * (1.0 - alpha[off])
         )
+
+    def _save_means(self, optimizer, args, kwargs):
+        del optimizer, args, kwargs
+        self._means_before = self.splats["means"].detach().clone()
+
+    @torch.no_grad()
+    def _damp_normal_step(self, optimizer, args, kwargs):
+        del optimizer, args, kwargs
+        means = self.splats["means"]
+        state = self.strategy_state
+        anchor_ids = state["anchor_ids"]
+        if self._means_before.shape != means.shape or len(anchor_ids) != len(means):
+            return
+        planar = torch.where(state["anchor_is_plane"][anchor_ids])[0]
+        normals = state["anchor_normals"][anchor_ids[planar]]
+        step = means[planar] - self._means_before[planar]
+        along = (step * normals).sum(-1, keepdim=True)
+        means[planar] -= (1.0 - self.cfg.plane_normal_step_ratio) * along * normals
+
+    def _per_axis_log_max(self, scales: torch.Tensor, max_scale: float) -> torch.Tensor:
+        log_max = torch.full_like(scales, math.log(max_scale))
+        gs_texture = self.strategy_state.get("gs_texture")
+        fine_max = self.cfg.strategy.texture_scale_max
+        if fine_max > 0 and gs_texture is not None:
+            n_known = min(len(gs_texture), len(scales))
+            fine = torch.where(gs_texture[:n_known] >= 1)[0]
+            if fine.numel():
+                log_major = math.log(min(fine_max, max_scale))
+                minor_max = getattr(self.cfg.strategy, "texture_minor_scale_max", 0.0)
+                if minor_max > 0:
+                    log_minor = math.log(min(minor_max, fine_max, max_scale))
+                    fine_s = scales[fine]
+                    major = fine_s.argmax(dim=-1, keepdim=True)
+                    cap = torch.full_like(fine_s, log_minor)
+                    cap.scatter_(1, major, log_major)
+                    log_max[fine] = cap
+                else:
+                    log_max[fine] = log_major
+        return log_max
+
+    @torch.no_grad()
+    def _clamp_scales_post_step(self, optimizer, args, kwargs):
+        del optimizer, args, kwargs
+        scales = self.splats["scales"]
+        if scales.numel() == 0:
+            return
+        max_scale = (
+            self.cfg.anchor_scale_max_ratio
+            * self.cfg.strategy.anchor_voxel_size
+        )
+        log_max = self._per_axis_log_max(scales, max_scale)
+        scales.clamp_max_(log_max)
+        anchor_ids = self.strategy_state.get("anchor_ids")
+        if anchor_ids is not None and len(anchor_ids) == len(scales):
+            planar = torch.where(self.strategy_state["anchor_is_plane"][anchor_ids])[0]
+            if planar.numel():
+                axis = scales[planar].argmin(dim=-1)
+                scales[planar, axis] = scales[planar, axis].clamp_max(
+                    math.log(self.cfg.plane_s3_max)
+                )
 
     def _add_anchor_scale_gradient(self, optimizer, args, kwargs):
         del optimizer, args, kwargs
@@ -560,7 +636,8 @@ class Runner(base.Runner):
             * self.cfg.strategy.anchor_voxel_size
         )
         # The voxel size is a global size reference, including GSs without anchors.
-        anchor_excess = F.relu(scales.detach() - math.log(max_scale))
+        log_max = self._per_axis_log_max(scales.detach(), max_scale)
+        anchor_excess = F.relu(scales.detach() - log_max)
         oversized_axes = anchor_excess.gt(0)
         large_mask = oversized_axes.any(dim=-1)
         large_count = int(large_mask.sum().item())
