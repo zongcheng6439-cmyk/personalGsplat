@@ -1,18 +1,16 @@
-"""Train every partition with depth-supervised Texture MCMC variants.
+"""Train every CityGS partition with voxel-plane Texture MCMC (H1n config).
 
-``--method`` selects per-GS anchors, weighted voxel anchors, or voxel-plane
-anchors. All methods share the same block partition, coarse PLY, GS budget,
-texture maps, dense depth maps and GPU scheduler.
-
-Voxel-plane blocks explicitly enable PGSR normal supervision and rendered-plane
-NCC by default. Set --pgsr_sv_lambda 0 for NCC alone, or --no-pgsr_loss to disable.
+All blocks share the partition, coarse PLY, GS budget, texture maps, dense
+depth maps and GPU scheduler. Each block runs utils/train/train_voxel_plane_block.py
+with the H1n flags in H1N_ARGS (see docs/voxel_plane_mcmc.md 4.10); add or
+override trainer flags with --extra_args "--flag value ...".
 Inputs: prepared scene, partition metadata/camera lists, coarse model, anchors.
 Outputs: per-block models, logs and block_training_info.json under result_dir.
 Run from the repository root (replace example paths):
-    python utils/train/train_all_partitions.py --method voxel_plane \
+    python utils/train/train_all_partitions.py \
         --data_dir /path/to/scene --block_dir /path/to/partitions \
         --coarse_dir /path/to/coarse --result_dir /path/to/results \
-        --plane_anchor_ply /path/to/plane_anchors.ply --pgsr_loss
+        --plane_anchor_ply /path/to/plane_anchors.ply
 """
 
 import argparse
@@ -20,6 +18,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -32,6 +31,34 @@ import numpy as np
 import torch
 from plyfile import PlyData
 from tqdm import tqdm
+
+REPO_DIR = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_DIR / "utils" / "train"))
+from block_utils import find_latest_coarse_ply  # noqa: E402
+
+# H1n (lutu section best at a fixed GS budget): anisotropic texture caps,
+# stroke-distance cap clamp(d/4, 1 cm, 5.5 cm), live voxel balance, major-axis
+# tangent split, zombie-keeper release and faster in-plane motion.
+H1N_ARGS = [
+    "--antialiased",
+    "--opacity-reg", "0.001",
+    "--plane-s3-max", "0.003",
+    "--anchor-scale-max-ratio", "0.55",
+    "--hard-scale-cap",
+    "--plane-normal-step-ratio", "0.33",
+    "--strategy.no-limit-anchor-distance",
+    "--strategy.texture-scale-max", "0.045",
+    "--strategy.texture-minor-scale-max", "0.012",
+    "--strategy.texture-dilate-voxels", "1",
+    "--strategy.stroke-dist-scale-slope", "0.25",
+    "--strategy.stroke-dist-scale-min", "0.01",
+    "--strategy.donor-voxel-balance", "0.5",
+    "--strategy.live-voxel-balance",
+    "--strategy.texture-skip-voxel-balance",
+    "--strategy.split-tangent-scale", "0.625",
+    "--strategy.split-major-only",
+    "--strategy.keeper-min-opacity", "0.005",
+]
 
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -225,27 +252,6 @@ def load_block_tasks(block_dir: Path, bbox_enlarge: float) -> Tuple[List[BlockTa
     return tasks, partitions
 
 
-def find_latest_coarse_ply(coarse_dir: Path) -> Path:
-    candidates = []
-    for path in (coarse_dir / "ply").glob("point_cloud_*.ply"):
-        match = re.search(r"(\d+)(?=\.ply$)", path.name)
-        if match:
-            candidates.append((int(match.group(1)), path))
-    point_cloud_dir = coarse_dir / "point_cloud"
-    if point_cloud_dir.is_dir():
-        for path in point_cloud_dir.rglob("*.ply"):
-            relative = str(path.relative_to(point_cloud_dir))
-            match = re.search(r"iteration[_-]?(\d+)", relative)
-            if match:
-                candidates.append((int(match.group(1)), path))
-    if candidates:
-        return max(candidates, key=lambda item: (item[0], str(item[1])))[1]
-    plys = sorted(coarse_dir.rglob("*.ply"))
-    if len(plys) == 1:
-        return plys[0]
-    raise FileNotFoundError(f"Cannot determine latest coarse PLY under {coarse_dir}")
-
-
 def count_initial_block_gaussians(
     tasks: List[BlockTask], partitions: dict, ply_path: Path
 ) -> None:
@@ -381,7 +387,6 @@ def build_command(task: BlockTask, args, result_dir: Path) -> Tuple[List[str], i
         "--strategy.cap-max", str(task.cap_max),
         "--strategy.active-noise-steps", "-1",
         "--strategy.noise-scale", str(args.noise_scale),
-        "--strategy.noise-injection-stop-iter", "-1",
         "--strategy.refine-start-iter", str(refine_every),
         "--strategy.refine-stop-iter", str(refine_stop),
         "--strategy.refine-every", str(refine_every),
@@ -391,42 +396,26 @@ def build_command(task: BlockTask, args, result_dir: Path) -> Tuple[List[str], i
         "--strategy.use-texture-score",
         "--strategy.use-grad-score",
     ]
-    if args.method == "texture_voxel":
-        command.extend(
-            [
-                "--strategy.surface-anchor-max-distance",
-                str(args.anchor_max_distance),
-                "--strategy.anchor-ply", str(args.anchor_ply),
-                "--strategy.anchor-voxel-size", str(args.anchor_voxel_size),
-            ]
-        )
-    elif args.method == "voxel_plane":
-        command.extend(
-            [
-                "--strategy.plane-anchor-ply", str(args.plane_anchor_ply),
-                "--strategy.anchor-voxel-size", str(args.anchor_voxel_size),
-                "--strategy.initial-plane-thickness",
-                str(args.initial_plane_thickness),
-                "--strategy.plane-normal-tolerance",
-                str(args.plane_normal_tolerance),
-                "--strategy.anchor-max-distance",
-                str(args.anchor_max_distance),
-                "--pgsr-loss" if args.pgsr_loss else "--no-pgsr-loss",
-                "--pgsr-sv-lambda", str(args.pgsr_sv_lambda),
-                "--pgsr-mv-lambda", str(args.pgsr_mv_lambda),
-                "--pgsr-start-iter", str(args.pgsr_start_iter),
-                "--pgsr-warmup-steps", str(args.pgsr_warmup_steps),
-                "--pgsr-every", str(args.pgsr_every),
-                "--pgsr-samples", str(args.pgsr_samples),
-            ]
-        )
-    else:
-        command.extend(
-            [
-                "--strategy.surface-anchor-max-distance",
-                str(args.anchor_max_distance),
-            ]
-        )
+    command.extend(
+        [
+            "--strategy.plane-anchor-ply", str(args.plane_anchor_ply),
+            "--strategy.anchor-voxel-size", str(args.anchor_voxel_size),
+            "--strategy.initial-plane-thickness", str(args.initial_plane_thickness),
+            "--strategy.plane-normal-tolerance", str(args.plane_normal_tolerance),
+            "--strategy.noise-injection-stop-iter", str(refine_stop),
+            "--pgsr-loss" if args.pgsr_loss else "--no-pgsr-loss",
+            "--pgsr-sv-lambda", str(args.pgsr_sv_lambda),
+            "--pgsr-mv-lambda", str(args.pgsr_mv_lambda),
+            "--pgsr-start-iter", str(args.pgsr_start_iter),
+            "--pgsr-warmup-steps", str(args.pgsr_warmup_steps),
+            "--pgsr-every", str(args.pgsr_every),
+            "--pgsr-samples", str(args.pgsr_samples),
+        ]
+    )
+    if args.free_space_ply is not None:
+        command.extend(["--free-space-ply", str(args.free_space_ply)])
+    command.extend(H1N_ARGS)
+    command.extend(shlex.split(args.extra_args))
     return command, max_steps
 
 
@@ -541,32 +530,26 @@ def print_summary(results: List[BlockResult]) -> None:
 def parse_args():
     repo_dir = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--method",
-        choices=(
-            "texture_anchor",
-            "texture_voxel",
-            "voxel_plane",
-        ),
-        default="voxel_plane",
-        help="All methods use texture maps, dense depth maps and anchors",
-    )
-    parser.add_argument("--data_dir", type=Path, default="/media/zc/SSD/ar/XX/B3/B3_seg/")
-    parser.add_argument("--block_dir", type=Path, default="/media/zc/SSD/ar/XX/B3/B3_seg/partition/partitions-dim_3_3_visibility_0.2/")
+    parser.add_argument("--data_dir", type=Path, required=True)
+    parser.add_argument("--block_dir", type=Path, required=True)
     parser.add_argument("--coarse_dir", type=Path, required=True)
-    parser.add_argument("--result_dir", type=Path, default="/media/zc/SSD/ar/XX/B3/B3_seg/gsaplt_large/")
+    parser.add_argument("--result_dir", type=Path, required=True)
     parser.add_argument(
-        "--trainer",
-        type=Path,
-        default=None,
-        help="Optional override; normally selected automatically from --method",
+        "--trainer", type=Path,
+        default=repo_dir / "utils/train/train_voxel_plane_block.py",
     )
-    parser.add_argument("--anchor_ply", type=Path, default=None)
-    parser.add_argument("--plane_anchor_ply", type=Path, default=None)
+    parser.add_argument("--plane_anchor_ply", type=Path, required=True)
+    parser.add_argument(
+        "--free_space_ply", type=Path, default=None,
+        help="LiDAR/SfM occupancy PLY for free-space suppression (e.g. sparse/0/extracted.ply)",
+    )
     parser.add_argument("--anchor_voxel_size", type=float, default=0.1)
-    parser.add_argument("--initial_plane_thickness", type=float, default=1e-4)
-    parser.add_argument("--plane_normal_tolerance", type=float, default=0.05)
-    parser.add_argument("--anchor_max_distance", type=float, default=0.5)
+    parser.add_argument("--initial_plane_thickness", type=float, default=1e-3)
+    parser.add_argument("--plane_normal_tolerance", type=float, default=0.02)
+    parser.add_argument(
+        "--extra_args", default="",
+        help="Extra trainer flags appended after H1N_ARGS (later flags win)",
+    )
     parser.add_argument("--python", default="python3")
     parser.add_argument("--min_free_gb", type=float, default=20.0)
     parser.add_argument("--gpu_wait_seconds", type=float, default=30.0)
@@ -582,17 +565,17 @@ def parse_args():
     parser.add_argument("--steps_per_image", type=int, default=50)
     parser.add_argument("--refine_stop_ratio", type=float, default=0.8)
     parser.add_argument("--scene_target_gs", type=int, default=8_000_000)
-    parser.add_argument("--sh_degree", type=int, default=0)
-    parser.add_argument("--means_lr", type=float, default=1.6e-5)
+    parser.add_argument("--sh_degree", type=int, default=1)
+    parser.add_argument("--means_lr", type=float, default=4.8e-5)
     parser.add_argument("--noise_scale", type=float, default=10.0)
     parser.add_argument("--depth_lambda", type=float, default=0.05)
     parser.add_argument("--depth_refine_lambda", type=float, default=0.01)
-    parser.add_argument("--min_opacity", type=float, default=0.005)
+    parser.add_argument("--min_opacity", type=float, default=0.02)
     parser.add_argument("--texture_weight", type=float, default=2.0)
     parser.add_argument("--grad_weight", type=float, default=1.0)
     parser.add_argument(
         "--pgsr_loss", action=argparse.BooleanOptionalAction, default=True,
-        help="Enable PGSR geometry/NCC for voxel_plane blocks only",
+        help="Enable PGSR normal supervision and rendered-plane NCC",
     )
     parser.add_argument("--pgsr_sv_lambda", type=float, default=0.015,
                         help="Single-view normal weight; 0 keeps only PGSR NCC")
@@ -605,39 +588,26 @@ def parse_args():
     parser.add_argument("--dry_run", action="store_true")
     args = parser.parse_args()
     args.repo_dir = repo_dir
-    default_trainers = {
-        "texture_anchor": repo_dir / "utils/train/train_texture_anchor_block.py",
-        "texture_voxel": repo_dir / "utils/train/train_weighted_anchor_block.py",
-        "voxel_plane": repo_dir / "utils/train/train_voxel_plane_block.py",
-    }
-    args.trainer = (
-        args.trainer.expanduser() if args.trainer else default_trainers[args.method]
-    )
+    args.method = "voxel_plane"
+    args.trainer = args.trainer.expanduser()
     if not args.trainer.is_file():
         parser.error(f"trainer does not exist: {args.trainer}")
-    if args.method == "texture_voxel":
-        if args.anchor_ply is not None:
-            args.anchor_ply = args.anchor_ply.expanduser()
-        if args.anchor_ply is None or not args.anchor_ply.is_file():
-            parser.error("texture_voxel requires an existing --anchor_ply")
-    if args.method == "voxel_plane":
-        if args.pgsr_loss and (
-            min(args.pgsr_sv_lambda, args.pgsr_mv_lambda) < 0
-            or args.pgsr_sv_lambda + args.pgsr_mv_lambda == 0
-            or min(args.pgsr_start_iter, args.pgsr_warmup_steps) < 0
-            or min(args.pgsr_every, args.pgsr_samples) < 1
-        ):
-            parser.error("PGSR requires nonnegative weights/start/warmup, a positive weight, and positive every/samples")
-        if args.plane_anchor_ply is not None:
-            args.plane_anchor_ply = args.plane_anchor_ply.expanduser()
-        if args.plane_anchor_ply is None or not args.plane_anchor_ply.is_file():
-            parser.error("voxel_plane requires an existing --plane_anchor_ply")
-        if args.initial_plane_thickness <= 0:
-            parser.error("initial_plane_thickness must be positive")
-        if args.plane_normal_tolerance <= 0:
-            parser.error("plane_normal_tolerance must be positive")
-    if args.anchor_max_distance <= 0:
-        parser.error("anchor_max_distance must be positive")
+    if args.pgsr_loss and (
+        min(args.pgsr_sv_lambda, args.pgsr_mv_lambda) < 0
+        or args.pgsr_sv_lambda + args.pgsr_mv_lambda == 0
+        or min(args.pgsr_start_iter, args.pgsr_warmup_steps) < 0
+        or min(args.pgsr_every, args.pgsr_samples) < 1
+    ):
+        parser.error("PGSR requires nonnegative weights/start/warmup, a positive weight, and positive every/samples")
+    args.plane_anchor_ply = args.plane_anchor_ply.expanduser()
+    if not args.plane_anchor_ply.is_file():
+        parser.error(f"plane_anchor_ply does not exist: {args.plane_anchor_ply}")
+    if args.free_space_ply is not None:
+        args.free_space_ply = args.free_space_ply.expanduser().resolve()
+        if not args.free_space_ply.is_file():
+            parser.error(f"free_space_ply does not exist: {args.free_space_ply}")
+    if args.initial_plane_thickness <= 0 or args.plane_normal_tolerance <= 0:
+        parser.error("initial_plane_thickness and plane_normal_tolerance must be positive")
     if args.depth_lambda < 0 or args.depth_refine_lambda < 0:
         parser.error("depth loss weights must be non-negative")
     if not 0 < args.refine_stop_ratio <= 1:
@@ -654,12 +624,9 @@ def main() -> int:
     args.data_dir = args.data_dir.resolve()
     args.result_dir = args.result_dir.resolve()
     args.trainer = args.trainer.resolve()
-    if args.anchor_ply is not None:
-        args.anchor_ply = args.anchor_ply.resolve()
-    if args.plane_anchor_ply is not None:
-        args.plane_anchor_ply = args.plane_anchor_ply.resolve()
+    args.plane_anchor_ply = args.plane_anchor_ply.resolve()
     tasks, partitions = load_block_tasks(args.block_dir, args.bbox_enlarge)
-    coarse_ply = find_latest_coarse_ply(args.coarse_dir)
+    coarse_ply = Path(find_latest_coarse_ply(str(args.coarse_dir)))
     print(f"Counting initial block Gaussians from {coarse_ply}")
     count_initial_block_gaussians(tasks, partitions, coarse_ply)
     assign_cap_max(tasks, args.scene_target_gs)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from pathlib import Path
@@ -273,3 +274,96 @@ def create_splats_with_optimizers(
         for name, _, lr in params
     }
     return parameters, optimizers
+
+
+def validate(cfg, world_size: int) -> None:
+    if world_size != 1:
+        raise ValueError("Texture MCMC block training supports one GPU per block")
+    if cfg.data_type != "colmap":
+        raise ValueError("block training currently requires --data-type colmap")
+    if not cfg.depth_loss:
+        raise ValueError("block training requires --depth-loss")
+    if cfg.normalize_world_space or cfg.packed:
+        raise ValueError("Texture MCMC block training requires unnormalized, unpacked data")
+    if cfg.batch_size != 1:
+        raise ValueError("Texture MCMC block training requires --batch-size 1")
+    if cfg.depth_lambda < 0 or cfg.depth_refine_lambda < 0:
+        raise ValueError("depth loss weights must be non-negative")
+    if cfg.depth_final_ramp_steps < 1:
+        raise ValueError("depth_final_ramp_steps must be at least 1")
+    for label, path in (
+        ("coarse_dir", cfg.coarse_dir),
+        ("block_cameras_json", cfg.block_cameras_json),
+    ):
+        if not path or not Path(path).expanduser().exists():
+            raise FileNotFoundError(f"{label} does not exist: {path}")
+    partitions_path = cfg.partitions_path or str(
+        Path(cfg.block_cameras_json).expanduser().parent / "partitions.pt"
+    )
+    if not Path(partitions_path).is_file():
+        raise FileNotFoundError(f"partitions_path does not exist: {partitions_path}")
+    cfg.partitions_path = str(Path(partitions_path).expanduser())
+
+
+def validate_block_assets(parser, cfg) -> None:
+    """Fail before model creation when a selected image lacks training assets."""
+    with Path(cfg.block_cameras_json).open("r", encoding="utf-8") as file:
+        rows = json.load(file)
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) or "img_name" not in row for row in rows
+    ):
+        raise ValueError(
+            "block_cameras_json must be a list of objects containing img_name"
+        )
+
+    requested = {str(row["img_name"]) for row in rows}
+    matched = set(parser.image_names)
+    missing_images = sorted(requested - matched)
+    if missing_images:
+        preview = ", ".join(missing_images[:5])
+        raise FileNotFoundError(
+            f"{len(missing_images)} block images were not found in COLMAP/images: "
+            f"{preview}"
+        )
+
+    if parser.test_every <= 0:
+        train_indices = list(range(len(parser.image_names)))
+    else:
+        train_indices = [
+            index
+            for index in range(len(parser.image_names))
+            if index % parser.test_every != 0
+        ]
+    if not train_indices:
+        raise ValueError("the selected block has no training images")
+
+    for label, attribute in (
+        ("mask", "mask_paths"),
+        ("depth map", "depth_paths"),
+        ("weight map", "weight_paths"),
+    ):
+        paths = getattr(parser, attribute, None)
+        if paths is None or len(paths) != len(parser.image_names):
+            raise RuntimeError(
+                f"Parser.{attribute} must align one-to-one with image_names"
+            )
+        missing = [paths[index] for index in train_indices if not Path(paths[index]).is_file()]
+        if missing:
+            preview = ", ".join(map(str, missing[:5]))
+            raise FileNotFoundError(
+                f"missing {len(missing)} selected {label} files; first: {preview}"
+            )
+
+    print(
+        f"Block assets validated: train_images={len(train_indices)}, "
+        "depth_maps=ok, weight_maps=ok, masks=ok"
+    )
+
+
+def create_block_parser(parser_class, cfg, **kwargs):
+    parser = parser_class(
+        **kwargs,
+        block_cameras_json=cfg.block_cameras_json,
+    )
+    validate_block_assets(parser, cfg)
+    return parser

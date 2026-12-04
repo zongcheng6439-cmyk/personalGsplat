@@ -1,3 +1,10 @@
+"""Merge trained CityGS block PLYs into one scene PLY.
+
+Each block keeps only the Gaussians whose rotated (and optionally contracted)
+xy falls in its own half-open partition cell; SH degree is read from the PLYs.
+Usage: python utils/partition/merge_block_ply.py --path RESULT_DIR --block_dir BLOCK_DIR
+Output: RESULT_DIR/final_merged_model.ply
+"""
 import os
 import argparse
 import json
@@ -9,7 +16,7 @@ from tqdm import tqdm
 from plyfile import PlyData, PlyElement
 from citygs_gsplat import CityGSPartitioning, PartitionCoordinates
 
-def load_ply(path, sh=3):
+def load_ply(path):
     plydata = PlyData.read(path)
     xyz = np.stack((np.asarray(plydata.elements[0]["x"]),
                     np.asarray(plydata.elements[0]["y"]),
@@ -23,12 +30,13 @@ def load_ply(path, sh=3):
 
     extra_f_names = [p.name for p in plydata.elements[0].properties if p.name.startswith("f_rest_")]
     extra_f_names = sorted(extra_f_names, key = lambda x: int(x.split('_')[-1]))
-    assert len(extra_f_names)==3*(sh + 1) ** 2 - 3
+    if len(extra_f_names) % 3:
+        raise ValueError(f"{path}: f_rest count {len(extra_f_names)} is not a multiple of 3")
     features_extra = np.zeros((xyz.shape[0], len(extra_f_names)))
     for idx, attr_name in enumerate(extra_f_names):
         features_extra[:, idx] = np.asarray(plydata.elements[0][attr_name])
     # Reshape (P,F*SH_coeffs) to (P, F, SH_coeffs except DC)
-    features_extra = features_extra.reshape((features_extra.shape[0], 3, (sh + 1) ** 2 - 1))
+    features_extra = features_extra.reshape((features_extra.shape[0], 3, -1))
 
     scale_names = [p.name for p in plydata.elements[0].properties if p.name.startswith("scale_")]
     scale_names = sorted(scale_names, key = lambda x: int(x.split('_')[-1]))
@@ -44,40 +52,23 @@ def load_ply(path, sh=3):
 
     return xyz, features_dc, features_extra, opacities, scales, rots
 
-def mkdir_p(dir_path):
-    if not os.path.exists(dir_path):
-        os.makedirs(dir_path)
-
 def save_merged_ply(
     xyz, features_dc, features_rest, opacity, scaling, rotation, path,
-    save_f_rest: bool = False  
 ):
-    mkdir_p(os.path.dirname(path))
-    xyz = xyz
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     normals = np.zeros_like(xyz)
 
     f_dc = features_dc.transpose(0, 2, 1).reshape(features_dc.shape[0], -1)
     
-    if save_f_rest:
-        f_rest = features_rest.transpose(0, 2, 1).reshape(features_rest.shape[0], -1)
-        f_rest_dim = f_rest.shape[1]
-    else:
-        f_rest = None
-        f_rest_dim = 0
-
-    opacities = opacity
-    scale = scaling
-    rot = rotation
+    # PLY stores f_rest channel-major ([N, 3, K] flattened), as load_ply reads it.
+    f_rest = features_rest.reshape(features_rest.shape[0], -1)
 
     attribute_names = [
         'x', 'y', 'z',
         'nx', 'ny', 'nz',
         'f_dc_0', 'f_dc_1', 'f_dc_2',
     ]
-
-    if save_f_rest:
-        attribute_names.extend([f'f_rest_{i}' for i in range(f_rest_dim)])
-    
+    attribute_names.extend([f'f_rest_{i}' for i in range(f_rest.shape[1])])
     attribute_names += [
         'opacity',
         'scale_0', 'scale_1', 'scale_2',
@@ -85,15 +76,13 @@ def save_merged_ply(
     ]
     dtype_full = [(attr, 'f4') for attr in attribute_names]
 
-    concat_list = [xyz, normals, f_dc]
-    if save_f_rest:
-        concat_list.append(f_rest)
-    concat_list.extend([opacities, scale, rot])
-    attributes = np.concatenate(concat_list, axis=1)
-
+    attributes = np.concatenate(
+        [xyz, normals, f_dc, f_rest, opacity, scaling, rotation], axis=1
+    )
     elements = np.empty(xyz.shape[0], dtype=dtype_full)
-    elements[:] = list(map(tuple, attributes))
-    
+    for index, name in enumerate(attribute_names):
+        elements[name] = attributes[:, index]
+
     el = PlyElement.describe(elements, 'vertex')
     PlyData([el]).write(path)
 
@@ -142,27 +131,17 @@ def search_load_file(model_path: str) -> str:
 
     return load_from
 
-def mkdir_p(path):
-    if path != '' and not os.path.exists(path):
-        os.makedirs(path)
-
 parser = argparse.ArgumentParser()
-parser.add_argument("--path",default='/media/zc/SSD/GS/lutu/parking01/coarse',
-                     help="Path to the model output directory")
-parser.add_argument("--block_dir",default='/media/zc/SSD/GS/lutu/parking01/coarse',
-                     help="Path to the model output directory")
-parser.add_argument("--sh",default='3', type=int)
-parser.add_argument("--block_dim", type=int, nargs="+", default=[3, 3],
-                    help="Block dimension list, example: --block_dim 2 3")                     
+parser.add_argument("--path", required=True,
+                    help="Result dir containing block/<row>_<col>/ models")
+parser.add_argument("--block_dir", required=True,
+                    help="Partition dir containing partitions.pt")
 args = parser.parse_args()
 
 
 checkpoint_dir = os.path.join(args.path, "block")
-dim_x = args.block_dim[0]
-dim_y = args.block_dim[1]
-print(f"model_dir: {checkpoint_dir}, dim_x : {dim_x}, dim_y: {dim_y}")
+print(f"model_dir: {checkpoint_dir}")
 print("Searching point cloud files...")
-max_iteration = -1
 checkpoint_files = []
 
 for i in os.listdir(checkpoint_dir):
@@ -223,7 +202,6 @@ def block_ownership_mask(block_id: int, coordinates: torch.Tensor) -> torch.Tens
 
 
 for pc_path in tqdm(checkpoint_files, desc="Loading blocks"):
-    # print(f"pc path: {pc_path}")
     result_name = pc_path.split('/')[-3] # 000_001  2 
     index_x, index_y = result_name.split("_") 
     target_id = torch.tensor([int(index_x), int(index_y)], dtype=torch.long)
@@ -232,8 +210,7 @@ for pc_path in tqdm(checkpoint_files, desc="Loading blocks"):
         raise ValueError(f"Partition {result_name} occurs {len(matches)} times in partitions.pt")
     block_id = int(matches.item())
     print(f"pc path: {pc_path}, result_name: {result_name}, block id: {block_id}")
-    # block_id = eval(pc_path.split('/')[-4].split('_')[-1])
-    xyz, f_dc, f_rest, opacity, scaling, rotation = load_ply(pc_path, sh=args.sh)
+    xyz, f_dc, f_rest, opacity, scaling, rotation = load_ply(pc_path)
     selection_xyz = torch.from_numpy(xyz).to(rotation_transform.dtype) @ rotation_transform
 
     if scene_contract:

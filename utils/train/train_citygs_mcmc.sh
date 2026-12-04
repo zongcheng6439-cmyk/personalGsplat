@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Large-scene pipeline: prepare edge-filtered depth supervision and voxel-plane
 # anchors, run two coarse steps per image, then train every block with the
-# latest Voxel Plane Texture MCMC before merging the block PLYs.
+# voxel-plane Texture MCMC H1n config (train_all_partitions.py H1N_ARGS)
+# before merging the block PLYs.
 # Input: prepared scene images/COLMAP/depth and plane anchors; output: coarse,
 # per-block models/logs and merged PLY under RESULT_DIR.
 # From the repository root in the training environment:
@@ -12,6 +13,8 @@ set -euo pipefail
 #   PGSR_SV_LAMBDA=0 bash utils/train/train_citygs_mcmc.sh /lutu/parking01 /lutu/parking01/run_pgsr blocks
 # Depth input: DEPTH_TAG=uint16 DEPTH_SCALE=1000 RAW_DEPTH_DIR=depth for ScanNet++.
 # PGSR_LOSS=0 disables PGSR; otherwise its default settings match the dispatcher.
+# FREE_SPACE_PLY defaults to DATA_DIR/sparse/0/extracted.ply when it exists;
+# BLOCK_EXTRA_ARGS="--flag value" appends/overrides block trainer flags.
 
 TRAIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UTIL_DIR="$(cd "$TRAIN_DIR/.." && pwd)"
@@ -146,27 +149,30 @@ if run_stage blocks; then
         0) pgsr_flag=--no-pgsr_loss ;;
         *) echo "PGSR_LOSS must be 0 or 1" >&2; exit 2 ;;
     esac
+    FREE_SPACE_PLY="${FREE_SPACE_PLY:-$DATA_DIR/sparse/0/extracted.ply}"
+    free_space_args=()
+    [[ -f "$FREE_SPACE_PLY" ]] && free_space_args=(--free_space_ply "$FREE_SPACE_PLY")
     "$PYTHON_BIN" "$TRAIN_DIR/train_all_partitions.py" \
-        --method voxel_plane \
         --data_dir "$DATA_DIR" \
         --block_dir "$BLOCK_DIR" \
         --coarse_dir "$COARSE_DIR" \
         --result_dir "$RESULT_DIR" \
         --plane_anchor_ply "$PLANE_ANCHOR_PLY" \
         --anchor_voxel_size "${ANCHOR_VOXEL_SIZE:-0.1}" \
-        --initial_plane_thickness "${INITIAL_PLANE_THICKNESS:-0.0001}" \
-        --plane_normal_tolerance "${PLANE_NORMAL_TOLERANCE:-0.05}" \
-        --anchor_max_distance "${ANCHOR_MAX_DISTANCE:-0.5}" \
+        --initial_plane_thickness "${INITIAL_PLANE_THICKNESS:-0.001}" \
+        --plane_normal_tolerance "${PLANE_NORMAL_TOLERANCE:-0.02}" \
+        "${free_space_args[@]}" \
         --scene_target_gs "$TARGET_GS" \
         --bbox_enlarge "${BLOCK_BBOX_ENLARGE:-0.0}" \
         --python "$PYTHON_BIN" \
         --data_factor "$DATA_FACTOR" \
         --steps_per_image "${STEPS_PER_IMAGE:-100}" \
-        --means_lr "${BLOCK_MEANS_LR:-1.6e-5}" \
+        --means_lr "${BLOCK_MEANS_LR:-4.8e-5}" \
         --noise_scale "${NOISE_SCALE:-10.0}" \
-        --sh_degree 0 \
-        --depth_lambda "${DEPTH_LAMBDA:-0.1}" \
-        --depth_refine_lambda "${DEPTH_REFINE_LAMBDA:-0.05}" \
+        --sh_degree "${SH_DEGREE:-1}" \
+        --min_opacity "${MIN_OPACITY:-0.02}" \
+        --depth_lambda "${DEPTH_LAMBDA:-0.05}" \
+        --depth_refine_lambda "${DEPTH_REFINE_LAMBDA:-0.01}" \
         --texture_weight "${TEXTURE_WEIGHT:-2.0}" \
         --grad_weight "${GRAD_WEIGHT:-1.0}" \
         "$pgsr_flag" \
@@ -176,13 +182,12 @@ if run_stage blocks; then
         --pgsr_warmup_steps "${PGSR_WARMUP_STEPS:-5000}" \
         --pgsr_every "${PGSR_EVERY:-2}" \
         --pgsr_samples "${PGSR_SAMPLES:-4096}" \
-        --min_free_gb "${MIN_FREE_GB:-6}"
+        --min_free_gb "${MIN_FREE_GB:-6}" \
+        --extra_args "${BLOCK_EXTRA_ARGS:-}"
 fi
 
 if run_stage merge; then
     "$PYTHON_BIN" "$PARTITION_DIR/merge_block_ply.py" \
         --path "$RESULT_DIR" \
-        --block_dir "$BLOCK_DIR" \
-        --block_dim "$BLOCK_X" "$BLOCK_Y" \
-        --sh 0
+        --block_dir "$BLOCK_DIR"
 fi

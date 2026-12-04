@@ -14,20 +14,15 @@
 # limitations under the License.
 
 from .base import Strategy
-from .anchor_mcmc import AnchorMCMCStrategy
-from .anchor_io import read_anchor_capacity_ply, read_dense_anchor_init_ply
 from .default import DefaultStrategy
 from .mcmc import MCMCStrategy
 from .texture_default import TextureDefaultStrategy
 from .texture_mcmc import TextureMCMCStrategy
 
 __all__ = [
-    "AnchorMCMCStrategy",
     "DefaultStrategy",
     "MCMCStrategy",
     "Strategy",
     "TextureDefaultStrategy",
     "TextureMCMCStrategy",
-    "read_anchor_capacity_ply",
-    "read_dense_anchor_init_ply",
 ]

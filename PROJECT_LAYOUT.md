@@ -1,59 +1,29 @@
 # Project layout
 
-The maintained gsplat checkout is the repository root:
-
-```text
-/home/zc/code/aibee/gsplat/
-```
-
-Main entry points:
-
-```text
-utils/train/train_citygs_mcmc.sh
-utils/train/train_all_partitions.py
-utils/train/train_block_densification.py
-utils/train/train_texture_anchor_block.py
-utils/train/train_weighted_anchor_block.py
-utils/train/train_classified_texture_anchor_block.py
-```
-
-Utilities are grouped under:
-
-```text
-utils/data_process/
-utils/data_process/depth_process/
-utils/partition/
-utils/result_process/
-utils/train/
-```
-
-`third/` contains third-party dependencies only.
-
-The root-level build, distribution, egg-info and CUDA artifacts are intentionally
-retained to avoid unnecessary recompilation.
-
-Typical large-scene command:
+Whole-scene (parking lot) pipeline, run from the repository root:
 
 ```bash
-cd /home/zc/code/aibee/gsplat
 bash utils/train/train_citygs_mcmc.sh DATA_DIR RESULT_DIR all
+# or one stage: prepare | coarse | partition | blocks | merge
 ```
 
-The source package, examples, utilities and build outputs are all located at the
-repository root, alongside `third/`.
+```text
+prepare    utils/data_process/prepare_citygs_data.py     depth edges, voxel-plane anchors
+coarse     examples/simple_trainer.py mcmc               2 steps per image, SH 0
+partition  utils/partition/partition.py                  partitions.pt, cameras-*.json, block_init/
+blocks     utils/train/train_all_partitions.py           GPU scheduler, H1n flags (H1N_ARGS)
+             -> utils/train/train_voxel_plane_block.py   one block, crops anchors to the block
+merge      utils/partition/merge_block_ply.py            RESULT_DIR/final_merged_model.ply
+```
 
-# weight anchor mcmc 
-1. voxel has min gs one and no redundant  
+Single-scene / section trainer:
 
-2. add normal loss 
+```text
+examples/train_voxel_plane_mcmc.py      voxel-plane Texture MCMC (original | dynamic)
+examples/simple_trainer_texture.py      shared texture/depth trainer base
+gsplat/strategy/voxel_plane_mcmc.py     fixed-anchor strategy (docs/voxel_plane_mcmc.md)
+gsplat/strategy/plane_mcmc.py           dynamic voxel ownership strategy
+```
 
-1. control noise number 
-
-2. through depth loss to 
-
-3. normal loss and depth loss 
-
-4. gs only random go in lidar surface   
-
-
-
+Shared helpers: `utils/train/block_utils.py` (coarse PLY lookup, block crop,
+block parser validation). `third/` contains third-party dependencies only.

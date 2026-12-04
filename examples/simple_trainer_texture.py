@@ -1,7 +1,7 @@
 """Train textured Gaussians from a COLMAP scene; writes models and diagnostics.
 
 From repository root: python examples/simple_trainer_texture.py --help
-Also used by train_weighted_anchor_mcmc.py. Depth inputs are selected using
+Also used by train_voxel_plane_mcmc.py. Depth inputs are selected using
 --depth-tag auto|la|uint16, --depth-dir and optional --depth-scale.
 """
 # SPDX-FileCopyrightText: Copyright 2023-2026 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.

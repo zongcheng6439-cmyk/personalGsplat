@@ -93,7 +93,6 @@ from .losses import (
 )
 from .losses_fused import FusedGaussianLosses
 from .strategy import (
-    AnchorMCMCStrategy,
     DefaultStrategy,
     MCMCStrategy,
     Strategy,
@@ -112,7 +111,6 @@ __all__ = [
     "color_correct_affine",
     "color_correct_quadratic",
     "PngCompression",
-    "AnchorMCMCStrategy",
     "DefaultStrategy",
     "MCMCStrategy",
     "TextureMCMCStrategy",

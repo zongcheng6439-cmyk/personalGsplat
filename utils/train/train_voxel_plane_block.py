@@ -19,7 +19,6 @@ if str(EXAMPLE_DIR) not in sys.path:
 import simple_trainer_texture as base  # noqa: E402
 import train_voxel_plane_mcmc as plane  # noqa: E402
 import block_utils as block  # noqa: E402
-import train_texture_anchor_block as common  # noqa: E402
 from gsplat.distributed import cli  # noqa: E402
 from gsplat.strategy.voxel_plane_mcmc import read_voxel_plane_ply  # noqa: E402
 
@@ -44,67 +43,65 @@ class Config(plane.Config):
 
 
 class Runner(plane.Runner):
+    """Voxel-plane Runner whose anchors are cropped to the current block.
+
+    Only the anchor binding differs from the full-scene trainer, so every
+    hook of plane.Runner (scale caps, normal-step damping, free space) applies.
+    """
+
     def bind_strategy_state(self) -> None:
         cfg = self.cfg
-        xyz, match_xyz, normals, is_plane = read_voxel_plane_ply(
-            cfg.strategy.plane_anchor_ply
-        )
+        strategy = cfg.strategy
         partitions_path = cfg.partitions_path or str(
             Path(cfg.block_cameras_json).parent / "partitions.pt"
         )
-        block_id = block._parse_block_id(
-            cfg.block_cameras_json, cfg.init_block_id
-        )
-        all_anchors = {
-            "means": torch.as_tensor(match_xyz, dtype=torch.float32),
-            "xyz": torch.as_tensor(xyz, dtype=torch.float32),
-            "normals": torch.as_tensor(normals, dtype=torch.float32),
-            "is_plane": torch.as_tensor(is_plane),
-        }
-        if block.find_preselected_block_ply(partitions_path, block_id):
-            selected = all_anchors
-        else:
-            selected = block._filter_splats_for_block(
-                all_anchors,
-                partitions_path,
-                block_id,
-                cfg.init_block_bbox_enlarge,
-                cfg.init_block_bbox_margin,
+        block_id = block._parse_block_id(cfg.block_cameras_json, cfg.init_block_id)
+
+        def set_block_anchors(state, means):
+            xyz, match_xyz, normals, is_plane = read_voxel_plane_ply(
+                strategy.plane_anchor_ply
             )
-        cfg.strategy.set_plane_anchors(
-            self.strategy_state,
-            self.splats["means"],
-            selected["xyz"].numpy(),
-            selected["means"].numpy(),
-            selected["normals"].numpy(),
-            selected["is_plane"].numpy(),
-        )
-        self._geometry_loss_values = {}
-        cfg.strategy.initialize_plane_gaussians(
-            self.splats, self.strategy_state
-        )
-        self.optimizers["quats"].register_step_pre_hook(
-            self._add_anchor_normal_gradient
-        )
-        self.optimizers["means"].register_step_pre_hook(
-            self._add_knn_plane_gradients
-        )
-        self.optimizers["scales"].register_step_pre_hook(
-            self._add_anchor_scale_gradient
-        )
+            anchors = {
+                "means": torch.as_tensor(match_xyz, dtype=torch.float32),
+                "xyz": torch.as_tensor(xyz, dtype=torch.float32),
+                "normals": torch.as_tensor(normals, dtype=torch.float32),
+                "is_plane": torch.as_tensor(is_plane),
+            }
+            if not block.find_preselected_block_ply(partitions_path, block_id):
+                anchors = block._filter_splats_for_block(
+                    anchors,
+                    partitions_path,
+                    block_id,
+                    cfg.init_block_bbox_enlarge,
+                    cfg.init_block_bbox_margin,
+                )
+            strategy.set_plane_anchors(
+                state,
+                means,
+                anchors["xyz"].numpy(),
+                anchors["means"].numpy(),
+                anchors["normals"].numpy(),
+                anchors["is_plane"].numpy(),
+            )
+
+        strategy.set_surface_anchors = set_block_anchors
+        try:
+            super().bind_strategy_state()
+        finally:
+            del strategy.set_surface_anchors
 
 
 def main(local_rank: int, world_rank: int, world_size: int, cfg: Config):
-    common.validate(cfg, world_size)
+    block.validate(cfg, world_size)
     cfg.init_type = "ply"
-    cfg.init_ply_path = common.find_latest_coarse_ply(cfg.coarse_dir)
+    cfg.init_ply_path = block.find_latest_coarse_ply(cfg.coarse_dir)
 
     original_parser = base.Parser
     original_create = base.create_splats_with_optimizers
     original_runner = base.Runner
 
     def parser_factory(**kwargs):
-        return common.create_block_parser(original_parser, cfg, **kwargs)
+        return block.create_block_parser(original_parser, cfg, **kwargs)
 
     def create_factory(parser, **kwargs):
         return block.create_splats_with_optimizers(
