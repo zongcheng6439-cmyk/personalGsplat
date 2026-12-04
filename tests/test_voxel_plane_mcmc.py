@@ -336,6 +336,62 @@ class VoxelPlaneMCMCTest(unittest.TestCase):
         torch.testing.assert_close(weights[0], torch.tensor(0.5))
         torch.testing.assert_close(weights[1], torch.tensor(0.125))
 
+    def test_dilation_ring_gets_small_isotropic_cap_but_strokes_keep_ribbon(self):
+        strategy = VoxelPlaneMCMCStrategy(
+            anchor_voxel_size=0.1,
+            texture_scale_max=0.045,
+            texture_minor_scale_max=0.012,
+            texture_dilate_scale_max=0.01,
+        )
+        strategy.plane_s3_max = 0.003
+        params = {
+            "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0]]).repeat(3, 1),
+            "scales": torch.tensor([[0.08, 0.03, 0.002]]).repeat(3, 1).log(),
+        }
+        state = {
+            "anchor_ids": torch.zeros(3, dtype=torch.long),
+            "anchor_is_plane": torch.tensor([True]),
+            "anchor_normals": torch.tensor([[0.0, 0.0, 1.0]]),
+            # 0: stroke, 1: ring (raised to 1 by dilation), 2: background
+            "gs_texture": torch.tensor([1.5, 1.0, 0.2]),
+            "gs_texture_core": torch.tensor([1.5, 0.3, 0.2]),
+        }
+        strategy._constrain_planar_shape(params, state, torch.arange(3))
+        s = params["scales"].exp()
+        torch.testing.assert_close(s[0], torch.tensor([0.045, 0.012, 0.002]))
+        torch.testing.assert_close(s[1], torch.tensor([0.01, 0.01, 0.002]))
+        torch.testing.assert_close(s[2], torch.tensor([0.08, 0.03, 0.002]))
+
+    def test_stroke_distance_cap_grows_linearly_and_clamps(self):
+        strategy = VoxelPlaneMCMCStrategy(
+            anchor_voxel_size=0.055,
+            stroke_dist_scale_slope=1.0 / 3.0,
+            stroke_dist_scale_min=0.01,
+            verbose=False,
+        )
+        # GS 0 is the stroke; others sit 1.5 cm, 6 cm and 1 m away.
+        means = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.015, 0.0, 0.0], [0.06, 0.0, 0.0], [1.0, 0.0, 0.0]]
+        )
+        state = {"gs_texture_core": torch.tensor([1.5, 0.1, 0.1, 0.1])}
+        strategy._update_stroke_cap(state, means)
+        cap = state["gs_stroke_cap"]
+        self.assertTrue(torch.isinf(cap[0]))
+        torch.testing.assert_close(cap[1:], torch.tensor([0.01, 0.02, 0.055]))
+
+        params = {
+            "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0]]).repeat(4, 1),
+            "scales": torch.full((4, 3), 0.05).log(),
+        }
+        state.update(
+            anchor_ids=torch.zeros(4, dtype=torch.long),
+            anchor_is_plane=torch.tensor([False]),
+        )
+        strategy._constrain_planar_shape(params, state, torch.arange(4))
+        torch.testing.assert_close(
+            params["scales"].exp()[:, 0], torch.tensor([0.05, 0.01, 0.02, 0.05])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

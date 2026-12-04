@@ -593,6 +593,17 @@ class Runner(base.Runner):
                     log_max[fine] = cap
                 else:
                     log_max[fine] = log_major
+        stroke_cap = self.strategy_state.get("gs_stroke_cap")
+        if stroke_cap is not None:
+            n = min(len(stroke_cap), len(scales))
+            log_max[:n] = torch.minimum(
+                log_max[:n], stroke_cap[:n, None].clamp_max(max_scale).log()
+            )
+        ring_max = getattr(self.cfg.strategy, "texture_dilate_scale_max", 0.0)
+        if ring_max > 0:
+            all_ids = torch.arange(len(scales), device=scales.device)
+            ring = self.cfg.strategy._ring_ids(self.strategy_state, all_ids)
+            log_max[ring] = math.log(min(ring_max, max_scale))
         return log_max
 
     @torch.no_grad()

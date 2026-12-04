@@ -272,7 +272,28 @@ lutu `parking01_section`（15k 步，1/8 留出，种子 42，199 万初始点�
 
 - H1i：长轴 > 6 cm 的 GS 从 13.2 万个降到 0，墙面和招牌窗口挡字的最大 GS 从 0.31 / 0.91 m 降到 0.055 m；opacity ≤ 0.005 的 GS 从 41.0% 降到 3.2%，有效 GS（opacity > 0.02）从 106 万增加到 179 万；有效 GS 长宽比中位数从 1.42 升到 2.13。
 - H1j：每个 0.1 m 体素内有效 GS 的 p99 从 31 升到 51，最大值从 105 升到 390，说明 GS 开始往文字体素集中。竞品同区域是 p99 72、最大 7795，有效 GS 812 万（我们约 155 万）。
-- 两组的表面前累计不透明度（遮挡诊断）和 H1f 基本相同，约 0.35–0.43。总数被 cap 卡住，下一步要提高 cap。
+- 两组的表面前累计不透明度（遮挡诊断）和 H1f 基本相同，约 0.35–0.43。
+
+### 4.10 笔画周边的尺寸上限（H1k / H1m / H1n）
+
+H1j 的中心点图里笔画位置已经正确，挡字的是笔画周边 3.7–5.5 cm、opacity 0.86–1.00 的背景 GS。一个尺度为 s 的 GS 渲染范围约 3s，所以离笔画 d 以内的 GS 尺度要不超过约 d/3 才盖不到笔画。
+
+- 每次 refine 快照纹理分数时，扩张前的分数另存为 `state["gs_texture_core"]`，`>= 1` 的 GS 是笔画本身。
+- `strategy.texture_dilate_scale_max`（H1k）：只因扩张被标记的周边 GS 三轴都截到该值，一刀切。
+- `strategy.stroke_dist_scale_slope` / `stroke_dist_scale_min`（H1m / H1n）：每次 refine 用 CPU `cKDTree` 查每个非笔画 GS 到最近笔画 GS 的距离 d，三轴上限为 `clamp(slope * d, stroke_dist_scale_min, anchor_voxel_size)`，再与训练器的 `anchor_scale_max_ratio` 上限取小。relocate/add 后和 `hard_scale_cap` 每步都生效。笔画 GS 仍用 4.8/4.9 的分轴上限。
+
+同上条件（199 万 GS，cap 不变）：
+
+| 组 | 配置差异（相对 H1j） | 留出 PSNR / SSIM / LPIPS | 墙面冻结窗口 PSNR / LPIPS | 墙面表面前不透明度 | 墙面头号挡字 GS |
+|---|---|---|---|---|---|
+| H1j | — | 29.42 / 0.816 / 0.414 | 27.55 / 0.282 | 0.363–0.411 | 3.7–5.5 cm |
+| H1k | 周边圈一律 ≤ 1 cm | 29.16 / 0.812 / 0.414 | 26.99 / 0.268 | 0.319–0.359 | 1.0–5.5 cm |
+| H1m | `clamp(d/3, 1 cm, 5.5 cm)` | 29.35 / 0.815 / 0.412 | 27.35 / 0.268 | 0.343–0.385 | 3.4–5.5 cm |
+| H1n | `clamp(d/4, 1 cm, 5.5 cm)` | 29.31 / 0.815 / 0.413 | 27.35 / 0.256 | 0.340–0.382 | 2.9–4.8 cm |
+
+- 一刀切（H1k）挡字最少，但固定预算下周边铺不满，留出 PSNR 降 0.26 dB；按距离线性放宽（H1m）补回约 3/4。
+- 斜率 1/3 → 1/4 墙面 LPIPS 再降 0.012，整体指标持平，当前推荐 H1n。均为单种子；种子间窗口 LPIPS 波动约 0.009。
+- 招牌窗口的头号挡字 GS 仍是 5.5 cm、离 LiDAR 16 cm，位于 LiDAR 空洞，距离规则管不到。
 
 ## 5. Voxel Plane 额外几何损失
 
@@ -378,6 +399,9 @@ L_{knn\_plane}=\operatorname{mean}
 | `strategy.texture_skip_voxel_balance` | `False` | 高纹理 GS 不参与体素平衡，见 4.9 |
 | `strategy.keeper_min_opacity` | `0`（关闭） | 低于该 opacity 的 keeper 可被 relocate，见 4.9；lutu 用 `0.005` |
 | `hard_scale_cap` | `False` | 每步对全部 GS 硬截断尺度，见 4.9 |
+| `strategy.texture_dilate_scale_max` | `0`（关闭） | 只因扩张被标记的周边 GS 三轴上限（m），见 4.10 |
+| `strategy.stroke_dist_scale_slope` | `0`（关闭） | 非笔画 GS 尺度上限随到笔画距离线性增长的斜率，见 4.10；lutu 推荐 `0.25` |
+| `strategy.stroke_dist_scale_min` | `0.01` | 上述上限的下限（m） |
 | `plane_normal_step_ratio` | `1.0` | 平面 GS 法向步长缩放，只加快面内移动；lutu 配 `means_lr 4.8e-5` 用 `0.33` |
 
 其中 `active_noise_steps=1000000` 不等于每步移动所有 GS：仍必须是 add/relocate 后的 active GS，并且当前图像可见。`noise_injection_stop_iter=-1` 表示训练期间不主动停止这套 active-visible noise。

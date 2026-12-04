@@ -101,6 +101,17 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     # rings) of a voxel holding a high-texture GS, so the background around
     # strokes cannot cover them with large opaque discs. 0 disables it.
     texture_dilate_voxels: int = 0
+    # Cap ALL axes (m) of GSs flagged only by the dilation ring (not high-texture
+    # themselves), so stroke neighbours stay small and cannot spread over strokes.
+    # 0 disables it; the ring then shares the stroke caps.
+    texture_dilate_scale_max: float = 0.0
+    # Distance-linear cap for non-stroke GSs: all axes <= clamp(slope * d,
+    # stroke_dist_scale_min, voxel cap), where d is the distance (m) to the
+    # nearest stroke GS (gs_texture_core >= 1), refreshed every refine.
+    # A splat of scale s reaches ~3s, so slope 1/3 keeps it off the stroke.
+    # 0 disables it.
+    stroke_dist_scale_slope: float = 0.0
+    stroke_dist_scale_min: float = 0.01
     # Divide donor weights by (GSs in the donor's anchor voxel) ** this power,
     # so crowded voxels stop absorbing relocations. 0 disables it.
     donor_voxel_balance: float = 0.0
@@ -144,6 +155,8 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             free_space_strides=None,
             free_space_off=None,
             gs_texture=None,
+            gs_texture_core=None,
+            gs_stroke_cap=None,
         )
         return state
 
@@ -171,6 +184,10 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             raise ValueError("texture_dilate_voxels must be non-negative")
         if self.donor_voxel_balance < 0:
             raise ValueError("donor_voxel_balance must be non-negative")
+        if self.stroke_dist_scale_slope < 0 or self.stroke_dist_scale_min <= 0:
+            raise ValueError("stroke_dist_scale_slope must be >= 0 and stroke_dist_scale_min > 0")
+        if self.texture_dilate_scale_max < 0:
+            raise ValueError("texture_dilate_scale_max must be non-negative")
         if self.texture_minor_scale_max < 0:
             raise ValueError("texture_minor_scale_max must be non-negative")
         if not 0 < self.split_tangent_scale <= 1:
@@ -549,6 +566,52 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
         return dst
 
     @torch.no_grad()
+    def _update_stroke_cap(self, state: Dict[str, Any], means: Tensor) -> None:
+        """Per-GS scale cap growing linearly with distance to the nearest stroke GS.
+
+        Stroke GSs (gs_texture_core >= 1) get inf (they keep the stroke caps).
+        Called once per refine from step_post_backward.
+        """
+        core = state.get("gs_texture_core")
+        if self.stroke_dist_scale_slope <= 0 or core is None:
+            state["gs_stroke_cap"] = None
+            return
+        n = min(len(core), len(means))
+        stroke = core[:n] >= 1
+        cap = torch.full((len(means),), float("inf"), device=means.device)
+        if stroke.any() and (~stroke).any():
+            points = means.detach()[:n].float().cpu().numpy()
+            if not np.isfinite(points).all():
+                raise ValueError("non-finite GS means in stroke-distance query")
+            tree = cKDTree(points[stroke.cpu().numpy()])
+            others = torch.where(~stroke)[0]
+            d, _ = tree.query(points[others.cpu().numpy()], k=1, workers=-1)
+            d = torch.as_tensor(d, dtype=torch.float32, device=means.device)
+            hi = self.anchor_voxel_size
+            cap[others] = (self.stroke_dist_scale_slope * d).clamp(
+                min(self.stroke_dist_scale_min, hi), hi
+            )
+        state["gs_stroke_cap"] = cap
+        if self.verbose:
+            c = cap[torch.isfinite(cap)]
+            if c.numel():
+                print(
+                    f"Stroke-distance cap: {int(stroke.sum()):,} stroke GSs; "
+                    f"non-stroke cap p10/p50/p90 = "
+                    f"{c.quantile(0.1) * 100:.1f}/{c.median() * 100:.1f}/"
+                    f"{c.quantile(0.9) * 100:.1f} cm"
+                )
+
+    def _ring_ids(self, state: Dict[str, Any], ids: Tensor) -> Tensor:
+        """Subset of ids flagged by the dilation ring only (needs gs_texture_core)."""
+        core = state.get("gs_texture_core")
+        texture = state.get("gs_texture")
+        if self.texture_dilate_scale_max <= 0 or core is None or texture is None:
+            return ids[:0]
+        ids = ids[ids < min(len(core), len(texture))]
+        return ids[(texture[ids] >= 1) & (core[ids] < 1)]
+
+    @torch.no_grad()
     def _dilate_texture(
         self, state: Dict[str, Any], means: Tensor | None = None
     ) -> None:
@@ -668,6 +731,14 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
         params["scales"][indices] = params["scales"][indices].clamp_max(
             math.log(self.anchor_voxel_size)
         )
+        stroke_cap = state.get("gs_stroke_cap")
+        if stroke_cap is not None:
+            ids = indices[indices < len(stroke_cap)]
+            ids = ids[torch.isfinite(stroke_cap[ids])]
+            if ids.numel():
+                params["scales"][ids] = torch.minimum(
+                    params["scales"][ids], stroke_cap[ids, None].log()
+                )
         gs_texture = state.get("gs_texture")
         if self.texture_scale_max > 0 and gs_texture is not None:
             # GSs added after the last snapshot have no score yet.
@@ -694,6 +765,11 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
                     params["scales"][fine] = params["scales"][fine].clamp_max(
                         log_major
                     )
+            ring = self._ring_ids(state, known)
+            if ring.numel():
+                params["scales"][ring] = params["scales"][ring].clamp_max(
+                    math.log(min(self.texture_dilate_scale_max, self.anchor_voxel_size))
+                )
         anchor_ids = state["anchor_ids"][indices]
         indices = indices[state["anchor_is_plane"][anchor_ids]]
         if indices.numel() == 0:
@@ -929,6 +1005,8 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             state["gs_texture"] = self._texture_signal(
                 state, n, params["means"].detach()[:, 0]
             )
+            state["gs_texture_core"] = state["gs_texture"].clone()
+            self._update_stroke_cap(state, params["means"])
             if self.texture_dilate_voxels > 0:
                 self._dilate_texture(state, params["means"])
         super().step_post_backward(
