@@ -15,6 +15,8 @@ set -euo pipefail
 # PGSR_LOSS=0 disables PGSR; otherwise its default settings match the dispatcher.
 # FREE_SPACE_PLY defaults to DATA_DIR/sparse/0/extracted.ply when it exists;
 # BLOCK_EXTRA_ARGS="--flag value" appends/overrides block trainer flags.
+# docker/run.sh does not forward the host environment; set variables inside:
+#   bash docker/run.sh env STEPS_PER_IMAGE=15 bash utils/train/train_citygs_mcmc.sh ...
 
 TRAIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UTIL_DIR="$(cd "$TRAIN_DIR/.." && pwd)"
@@ -52,7 +54,8 @@ count_images() {
         echo "Missing image directory: $image_dir" >&2
         return 1
     }
-    find "$image_dir" -type f \( \
+    # -L: images/ may be a symlink to the raw capture directory.
+    find -L "$image_dir" -type f \( \
         -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \
         -o -iname '*.tif' -o -iname '*.tiff' \
     \) -print | wc -l
@@ -168,7 +171,7 @@ if run_stage blocks; then
         --data_factor "$DATA_FACTOR" \
         --steps_per_image "${STEPS_PER_IMAGE:-100}" \
         --means_lr "${BLOCK_MEANS_LR:-4.8e-5}" \
-        --noise_scale "${NOISE_SCALE:-10.0}" \
+        --noise_scale "${NOISE_SCALE:-30.0}" \
         --sh_degree "${SH_DEGREE:-1}" \
         --min_opacity "${MIN_OPACITY:-0.02}" \
         --depth_lambda "${DEPTH_LAMBDA:-0.05}" \

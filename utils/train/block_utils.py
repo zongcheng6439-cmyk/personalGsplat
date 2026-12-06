@@ -240,10 +240,12 @@ def create_splats_with_optimizers(
     loaded_sh = 1 + splats["shN"].shape[1]
     required_sh = (sh_degree + 1) ** 2
     if loaded_sh < required_sh:
-        raise ValueError(
-            f"coarse PLY has {loaded_sh} SH coefficients, but degree "
-            f"{sh_degree} requires {required_sh}"
-        )
+        # The coarse stage trains SH 0; start the extra bands at zero, as the
+        # single-scene trainer does for a fresh initialization.
+        shN = splats["shN"]
+        pad = shN.new_zeros(shN.shape[0], required_sh - loaded_sh, shN.shape[2])
+        splats["shN"] = torch.cat([shN, pad], dim=1)
+        print(f"Padded coarse SH from {loaded_sh} to {required_sh} coefficients")
     splats = {
         name: value[world_rank::world_size] for name, value in splats.items()
     }

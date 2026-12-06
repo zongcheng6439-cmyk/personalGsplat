@@ -567,7 +567,7 @@ def parse_args():
     parser.add_argument("--scene_target_gs", type=int, default=8_000_000)
     parser.add_argument("--sh_degree", type=int, default=1)
     parser.add_argument("--means_lr", type=float, default=4.8e-5)
-    parser.add_argument("--noise_scale", type=float, default=10.0)
+    parser.add_argument("--noise_scale", type=float, default=30.0)
     parser.add_argument("--depth_lambda", type=float, default=0.05)
     parser.add_argument("--depth_refine_lambda", type=float, default=0.01)
     parser.add_argument("--min_opacity", type=float, default=0.02)

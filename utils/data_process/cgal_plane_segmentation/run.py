@@ -15,6 +15,8 @@ If ``--anchor-output`` is omitted, ``OUTPUT_anchors.ply`` is generated.
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -35,17 +37,19 @@ def main() -> None:
     source_dir = Path(__file__).resolve().parent
     build_dir = args.build_dir.resolve()
     binary = build_dir / "cgal_plane_segmentation"
-    subprocess.run(
-        [
-            "cmake",
-            "-S",
-            str(source_dir),
-            "-B",
-            str(build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
-        ],
-        check=True,
-    )
+    configure = ["cmake", "-S", str(source_dir), "-B", str(build_dir),
+                 "-DCMAKE_BUILD_TYPE=Release"]
+    # The training container has no make; the conda env ships ninja, CGAL and
+    # a compiler exported as $CXX by docker/run.sh.
+    if shutil.which("make") is None and shutil.which("ninja") is not None:
+        if not (build_dir / "build.ninja").is_file() and build_dir.exists():
+            shutil.rmtree(build_dir)
+        configure += ["-G", "Ninja"]
+    if os.environ.get("CXX"):
+        configure.append(f"-DCMAKE_CXX_COMPILER={os.environ['CXX']}")
+    if os.environ.get("CONDA_PREFIX"):
+        configure.append(f"-DCMAKE_PREFIX_PATH={os.environ['CONDA_PREFIX']}")
+    subprocess.run(configure, check=True)
     build_command = ["cmake", "--build", str(build_dir), "--parallel", "2"]
     if args.rebuild:
         build_command.append("--clean-first")

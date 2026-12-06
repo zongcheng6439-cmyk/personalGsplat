@@ -5,8 +5,15 @@
 #include <CGAL/linear_least_squares_fitting_3.h>
 #include <CGAL/pca_estimate_normals.h>
 #include <CGAL/squared_distance_3.h>
+#include <CGAL/version.h>
 #include <CGAL/Shape_detection/Region_growing/Region_growing.h>
+// CGAL 5.6 removed Region_growing_on_point_set.h in favour of Point_set.h.
+#if CGAL_VERSION_NR >= 1050601000
+#define CGAL_RG_NEW_API 1
+#include <CGAL/Shape_detection/Region_growing/Point_set.h>
+#else
 #include <CGAL/Shape_detection/Region_growing/Region_growing_on_point_set.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +38,16 @@ using Plane = Kernel::Plane_3;
 using Point_set = CGAL::Point_set_3<Point>;
 using Point_map = Point_set::Point_map;
 using Normal_map = Point_set::Vector_map;
+#ifdef CGAL_RG_NEW_API
+using Neighbor_query =
+    CGAL::Shape_detection::Point_set::K_neighbor_query_for_point_set<Point_set>;
+using Region_type = CGAL::Shape_detection::Point_set::
+    Least_squares_plane_fit_region_for_point_set<Point_set>;
+using Sorting = CGAL::Shape_detection::Point_set::
+    Least_squares_plane_fit_sorting_for_point_set<Point_set, Neighbor_query>;
+using Region_growing =
+    CGAL::Shape_detection::Region_growing<Neighbor_query, Region_type>;
+#else
 using Neighbor_query = CGAL::Shape_detection::Point_set::K_neighbor_query<
     Kernel, Point_set, Point_map>;
 using Region_type = CGAL::Shape_detection::Point_set::Least_squares_plane_fit_region<
@@ -39,6 +56,7 @@ using Sorting = CGAL::Shape_detection::Point_set::Least_squares_plane_fit_sortin
     Kernel, Point_set, Neighbor_query, Point_map>;
 using Region_growing = CGAL::Shape_detection::Region_growing<
     Point_set, Neighbor_query, Region_type, Sorting::Seed_map>;
+#endif
 using Region = std::vector<std::size_t>;
 
 struct Options {
@@ -360,6 +378,29 @@ int main(int argc, char** argv) {
         points, options.normal_k,
         CGAL::parameters::point_map(points.point_map()).normal_map(normals));
 
+    std::vector<Region> regions;
+#ifdef CGAL_RG_NEW_API
+    namespace PS = CGAL::Shape_detection::Point_set;
+    Neighbor_query neighbors = PS::make_k_neighbor_query(
+        points, CGAL::parameters::k_neighbors(options.region_k));
+    Region_type region_type = PS::make_least_squares_plane_fit_region(
+        points, CGAL::parameters::maximum_distance(options.distance)
+                    .maximum_angle(options.normal_angle)
+                    .minimum_region_size(options.min_points));
+    Sorting sorting = PS::make_least_squares_plane_fit_sorting(points, neighbors);
+    sorting.sort();
+    Region_growing region_growing(points, sorting.ordered(), neighbors, region_type);
+    std::vector<Region_growing::Primitive_and_region> detected;
+    region_growing.detect(std::back_inserter(detected));
+    // Indices equal offsets: the point set was garbage-collected above.
+    for (const auto& item : detected) {
+      Region region;
+      region.reserve(item.second.size());
+      for (const Point_set::Index id : item.second)
+        region.push_back(static_cast<std::size_t>(id));
+      regions.push_back(std::move(region));
+    }
+#else
     Neighbor_query neighbors(points, options.region_k, points.point_map());
     Region_type region_type(points, options.distance, options.normal_angle,
                             options.min_points, points.point_map(), normals);
@@ -367,8 +408,8 @@ int main(int argc, char** argv) {
     sorting.sort();
     Region_growing region_growing(
         points, neighbors, region_type, sorting.seed_map());
-    std::vector<Region> regions;
     region_growing.detect(std::back_inserter(regions));
+#endif
     std::cout << "CGAL proposed " << regions.size() << " regions\n";
 
     Point_set output;
