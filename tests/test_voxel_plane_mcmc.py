@@ -259,6 +259,23 @@ class VoxelPlaneMCMCTest(unittest.TestCase):
         dead = strategy._dead_mask(torch.tensor([0.002, 0.012, 0.012, 0.01]))
         self.assertEqual(dead.tolist(), [True, False, True, True])
 
+    def test_dead_keepers_in_view_excludes_unseen_and_free_space(self):
+        strategy = VoxelPlaneMCMCStrategy(
+            min_opacity=0.02, keeper_min_opacity=0.005, reanchor_dead_keepers=True
+        )
+        # Keepers: anchor 0 -> GS 0 (seen), anchor 1 -> GS 2 (unseen),
+        # anchor 3 -> GS 3 (seen but in free space).
+        strategy._active_state = {
+            "anchor_keeper_ids": torch.tensor([0, 2, -1, 3]),
+            "anchor_ids": torch.tensor([0, 1, 1, 3]),
+            "window_visible": torch.tensor([True, True, False, True]),
+            "free_space_off": torch.tensor([False, False, False, True]),
+        }
+        dead = strategy._dead_mask(torch.tensor([0.001, 0.9, 0.001, 0.001]))
+        gs, anchors = strategy._dead_keepers_in_view(strategy._active_state, dead)
+        self.assertEqual(gs.tolist(), [0])
+        self.assertEqual(anchors.tolist(), [0])
+
     def test_split_major_only_offsets_symmetrically_and_preserves_minor_axis(self):
         torch.manual_seed(0)
         strategy = VoxelPlaneMCMCStrategy(

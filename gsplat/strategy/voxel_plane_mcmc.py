@@ -135,6 +135,12 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     # Surface keepers with opacity <= keeper_min_opacity (or relocated away from
     # their anchor) lose relocation immunity so transparent zombie keepers are freed.
     keeper_min_opacity: float = 0.0
+    # A dead surface keeper that was rendered since the last refine keeps its
+    # own position, shape, colour and anchor and only takes the relocation
+    # opacity reset, instead of being copied onto a donor. One GS per seen
+    # anchor survives, so sparsely observed surfaces are not drained into
+    # high-gradient regions. Free-space keepers still relocate normally.
+    reanchor_dead_keepers: bool = False
 
     def initialize_state(self) -> Dict[str, Any]:
         state = super().initialize_state()
@@ -154,6 +160,7 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             free_space_size=None,
             free_space_strides=None,
             free_space_off=None,
+            window_visible=None,
             gs_texture=None,
             gs_texture_core=None,
             gs_stroke_cap=None,
@@ -194,6 +201,8 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             raise ValueError("split_tangent_scale must be in (0, 1]")
         if not 0 <= self.keeper_min_opacity < 1:
             raise ValueError("keeper_min_opacity must be in [0, 1)")
+        if self.reanchor_dead_keepers and not self.keep_one_per_anchor:
+            raise ValueError("reanchor_dead_keepers requires keep_one_per_anchor")
 
     @torch.no_grad()
     def set_surface_anchors(self, state: Dict[str, Any], means: Tensor) -> None:
@@ -887,10 +896,38 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
                 f"after {phase}: {path}"
             )
 
+    def _dead_keepers_in_view(
+        self, state: Dict[str, Any], dead: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """Return (dead keepers rendered since the last refine, their anchor ids)."""
+        keepers = state["anchor_keeper_ids"]
+        valid = keepers >= 0
+        gs = keepers[valid]
+        window = state.get("window_visible")
+        if window is None:
+            return dead[:0], dead[:0]
+        select = dead[gs] & window[gs]
+        free_space_off = state.get("free_space_off")
+        if free_space_off is not None:
+            select &= ~free_space_off[gs]
+        return gs[select], torch.where(valid)[0][select]
+
     @torch.no_grad()
     def _relocate_gs(self, params, optimizers, binoms, scene=None) -> int:
         opacity = torch.sigmoid(params["opacities"].flatten())
-        indices = torch.where(self._dead_mask(opacity))[0]
+        dead = self._dead_mask(opacity)
+        indices = torch.where(dead)[0]
+        reanchor = reanchor_anchors = None
+        saved = {}
+        if self.reanchor_dead_keepers:
+            reanchor, reanchor_anchors = self._dead_keepers_in_view(
+                self._active_state, dead
+            )
+            saved = {
+                key: value[reanchor].clone()
+                for key, value in params.items()
+                if key != "opacities"
+            }
         need_pre = self.split_major_only and self.split_tangent_scale < 1
         pre_means = params["means"].detach().clone() if need_pre else None
         pre_scales = params["scales"].detach().clone() if need_pre else None
@@ -899,11 +936,21 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             touched = self._split_tangent(
                 params, *self._last_pairs, pre_means=pre_means, pre_scales=pre_scales
             )
+            if reanchor is not None and reanchor.numel() > 0:
+                # Back on its own anchor with its learned shape and colour;
+                # only the relocation opacity reset is kept.
+                for key, value in saved.items():
+                    params[key][reanchor] = value
+                self._active_state["anchor_ids"][reanchor] = reanchor_anchors
+                if self.verbose:
+                    print(f"Re-anchored {reanchor.numel():,} dead keepers.")
             self._constrain_surface_anchored_gs(
                 params, self._active_state, touched
             )
             self._constrain_planar_shape(params, self._active_state, touched)
             self._save_plane_gs(params, self._active_state, "relocate")
+        if reanchor is not None:
+            self._active_state["window_visible"].fill_(False)
         return count
 
     @torch.no_grad()
@@ -984,6 +1031,14 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             else (radii > 0).any(0)
         )
         state["visible_gs_ids"] = torch.where(visible)[0]
+        if self.reanchor_dead_keepers:
+            window = state.get("window_visible")
+            if window is None or len(window) != len(visible):
+                window = torch.zeros_like(visible)
+            elif window.dtype != torch.bool:
+                # sample_add appends zeros with the default float dtype.
+                window = window.bool()
+            state["window_visible"] = window | visible
         visible_ids = state["visible_gs_ids"]
         state["plane_gs_ids"] = visible_ids[
             state["anchor_is_plane"][state["anchor_ids"][visible_ids]]
