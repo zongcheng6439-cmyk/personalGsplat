@@ -322,7 +322,6 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     def _tracked_state(state: Dict[str, Any]) -> Dict[str, Tensor]:
         excluded = {
             "binoms",
-            "surface_anchor",
             "noise_active_until",
             "anchor_xyz",
             "anchor_normals",

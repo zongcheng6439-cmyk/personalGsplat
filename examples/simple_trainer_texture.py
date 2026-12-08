@@ -508,9 +508,7 @@ class Runner:
 
     def bind_strategy_state(self) -> None:
         """Bind optional geometry state after strategy initialization."""
-        if isinstance(
-            self.cfg.strategy, (TextureDefaultStrategy, TextureMCMCStrategy)
-        ):
+        if isinstance(self.cfg.strategy, TextureMCMCStrategy):
             self.cfg.strategy.set_surface_anchors(
                 self.strategy_state, self.splats["means"]
             )
@@ -2010,11 +2008,7 @@ if __name__ == "__main__":
         "texture_default": (
             "Default duplicate/split/prune densification guided by texture score.",
             Config(
-                strategy=TextureDefaultStrategy(
-                    verbose=True,
-                    surface_anchor_constraint=True,
-                    surface_anchor_max_distance=0.1,
-                ),
+                strategy=TextureDefaultStrategy(verbose=True),
             ),
         ),
         "mcmc": (

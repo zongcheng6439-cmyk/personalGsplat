@@ -51,9 +51,6 @@ class TextureMCMCStrategy(MCMCStrategy):
     noise_opacity_t: float = 0.054
     noise_opacity_k: float = 100.0
     _noise_decay_steps: int | None = field(default=None, init=False, repr=False)
-    # Optional surface-anchor constraint for newly added/relocated GSs only.
-    surface_anchor_constraint: bool = False
-    surface_anchor_max_distance: float = 0.1
 
     def initialize_state(self) -> Dict[str, Any]:
         state = super().initialize_state()
@@ -90,8 +87,6 @@ class TextureMCMCStrategy(MCMCStrategy):
             raise ValueError("active_noise_steps must be -1 or non-negative")
         if self.noise_scale < 0:
             raise ValueError("noise_scale must be non-negative")
-        if self.surface_anchor_constraint and self.surface_anchor_max_distance <= 0:
-            raise ValueError("surface_anchor_max_distance must be positive")
 
     def set_training_steps(self, max_steps: int) -> None:
         if max_steps <= 0:
@@ -105,17 +100,13 @@ class TextureMCMCStrategy(MCMCStrategy):
         return self.noise_scale * 0.1**progress
 
 
-    # Surface-anchor constraint block. Remove this method and the marked calls
-    # below to completely remove the feature.
     @torch.no_grad()
     def set_surface_anchors(self, state: Dict[str, Any], means: Tensor) -> None:
+        """Initialize per-GS state; plane strategies also bind LiDAR anchors."""
         state["noise_active_until"] = torch.full(
             (len(means),), -1, dtype=torch.long, device=means.device
         )
-        if self.surface_anchor_constraint:
-            state["surface_anchor"] = means.detach().clone()
 
-    @torch.no_grad()
     def _inherit_surface_anchors(
         self,
         state: Dict[str, Any],
@@ -123,41 +114,7 @@ class TextureMCMCStrategy(MCMCStrategy):
         source_indices: Tensor,
         append: bool = False,
     ) -> None:
-        anchors = state.get("surface_anchor")
-        if not self.surface_anchor_constraint or anchors is None or indices.numel() == 0:
-            return
-        inherited = anchors[source_indices].clone()
-        if append:
-            state["surface_anchor"] = torch.cat((anchors, inherited))
-        else:
-            anchors[indices] = inherited
-
-    @torch.no_grad()
-    def _constrain_surface_anchored_gs(
-        self, params, state: Dict[str, Any], indices: Tensor
-    ) -> None:
-        anchors = state.get("surface_anchor")
-        if (
-            not self.surface_anchor_constraint
-            or anchors is None
-            or indices.numel() == 0
-        ):
-            return
-        means = params["means"]
-        if anchors.shape != means.shape:
-            raise RuntimeError(
-                "surface_anchor and means must have identical shapes, got "
-                f"{tuple(anchors.shape)} and {tuple(means.shape)}"
-            )
-        offset = means[indices] - anchors[indices]
-        distance = offset.norm(dim=-1, keepdim=True)
-        period = 2.0 * self.surface_anchor_max_distance
-        reflected_distance = distance.remainder(period)
-        reflected_distance = torch.minimum(
-            reflected_distance, period - reflected_distance
-        )
-        ratio = reflected_distance / distance.clamp_min(1e-12)
-        means[indices] = anchors[indices] + offset * ratio
+        """Hook for plane strategies to copy donor anchor IDs; no-op here."""
 
     def _mark_noise_active(self, state: Dict[str, Any], indices: Tensor) -> None:
         if indices.numel() > 0:
@@ -203,7 +160,6 @@ class TextureMCMCStrategy(MCMCStrategy):
         active = torch.where(state["noise_active_until"] >= step)[0]
         if noise_stop < 0 or step < noise_stop:
             self._inject_active_noise(params, active, lr)
-        self._constrain_surface_anchored_gs(params, state, active)
 
     @staticmethod
     def _quantile_normalize(values: Tensor, quantile: float) -> Tensor:
@@ -352,7 +308,7 @@ class TextureMCMCStrategy(MCMCStrategy):
         return {
             key: value
             for key, value in state.items()
-            if key not in {"binoms", "surface_anchor", "noise_active_until"}
+            if key not in {"binoms", "noise_active_until"}
             and isinstance(value, Tensor)
             and value.ndim > 0
         }
@@ -382,7 +338,7 @@ class TextureMCMCStrategy(MCMCStrategy):
                 scene=scene,
                 sampling_weights=self._weight,
             )                    
-            # Mark only the GSs relocated in this call as surface-constrained.
+            # Relocated GSs inherit donor anchors and become noise-active.
             self._inherit_surface_anchors(
                 self._active_state, torch.where(dead_mask)[0], sampled_idxs
             )
@@ -428,7 +384,7 @@ class TextureMCMCStrategy(MCMCStrategy):
                 )
 
             self._active_state.update(tracked)
-            # New GSs inherit the donor's original surface anchor.
+            # New GSs inherit the donor's anchor.
             added = torch.arange(current, current + n_gs, device=params["means"].device)
             self._inherit_surface_anchors(
                 self._active_state, added, sampled_idxs, append=True

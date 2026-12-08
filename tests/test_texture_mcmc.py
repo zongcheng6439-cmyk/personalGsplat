@@ -28,13 +28,12 @@ class TextureMCMCStrategyTest(unittest.TestCase):
     @mock.patch(
         "gsplat.strategy.ops.compute_relocation", side_effect=_identity_relocation
     )
-    def test_dead_relocation_inherits_anchor_below_and_at_cap(self, _relocation):
+    def test_dead_relocation_marks_noise_active_below_and_at_cap(self, _relocation):
         for cap_max in (2, 10):
             with self.subTest(cap_max=cap_max):
                 strategy = TextureMCMCStrategy(
                     cap_max=cap_max,
                     min_opacity=0.05,
-                    surface_anchor_constraint=True,
                 )
                 params = _params()
                 optimizers = {
@@ -57,10 +56,8 @@ class TextureMCMCStrategyTest(unittest.TestCase):
                     del strategy._active_step
 
                 self.assertEqual(relocated, 1)
-                torch.testing.assert_close(
-                    state["surface_anchor"][0],
-                    torch.tensor([10.0, 0.0, 0.0]),
-                )
+                self.assertGreaterEqual(int(state["noise_active_until"][0]), 0)
+                self.assertEqual(int(state["noise_active_until"][1]), -1)
 
 if __name__ == "__main__":
     unittest.main()

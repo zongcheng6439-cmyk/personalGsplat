@@ -27,7 +27,7 @@
 | 新增位置 | 全局按分布采样 | `add_hot_fraction=0.3` / `add_hot_probability=0.7`：70% 概率把新点定向投放到分数 top-30% 的"热点"高斯附近 |
 | 梯度统计 | 无 | 屏幕空间**绝对梯度**（absgrad）累积 + 分位数门控（`texture_quantile/grad_quantile=0.9`），抗噪 |
 | 噪声日程 | `lr × noise_lr`，与优化器耦合 | **独立噪声日程**：`noise_scale=10`，按训练进度指数衰减到 10%（`noise_scale_at_step`），`active_noise_steps` 可控；噪声门控参数 `noise_opacity_t=0.054` |
-| 表面约束 | 无 | `surface_anchor_constraint`：新增/瞬移的高斯可选约束在锚点附近（`surface_anchor_max_distance`） |
+| 表面约束 | 无 | 无（原 `surface_anchor_constraint` 已于 2026-12-08 删除；锚点约束由 VoxelPlaneMCMC 层负责） |
 
 ### 1.3 VoxelPlaneMCMC 层：LiDAR 体素平面锚点（GeoGaussian 式几何先验）
 

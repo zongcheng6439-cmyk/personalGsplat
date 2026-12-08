@@ -34,8 +34,6 @@ class TextureDefaultStrategy(DefaultStrategy):
     top_k: int = 3
     texture_update_every: int = 1
     score_debug_dir: str | None = None
-    surface_anchor_constraint: bool = False
-    surface_anchor_max_distance: float = 0.1
 
     def initialize_state(self, scene_scale: float = 1.0) -> Dict[str, Any]:
         state = super().initialize_state(scene_scale)
@@ -43,7 +41,6 @@ class TextureDefaultStrategy(DefaultStrategy):
         state["texture_pixel_num"] = None
         state["absgrad_sum"] = None
         state["grad_count"] = None
-        state["surface_anchor"] = None
         return state
 
     def check_sanity(self, params, optimizers):
@@ -54,34 +51,6 @@ class TextureDefaultStrategy(DefaultStrategy):
             raise ValueError("score quantiles must be in (0, 1]")
         if self.top_k <= 0 or self.texture_update_every <= 0:
             raise ValueError("top_k and texture_update_every must be positive")
-        if self.surface_anchor_constraint and self.surface_anchor_max_distance <= 0:
-            raise ValueError("surface_anchor_max_distance must be positive")
-
-    @torch.no_grad()
-    def set_surface_anchors(self, state: Dict[str, Any], means: Tensor) -> None:
-        if self.surface_anchor_constraint:
-            state["surface_anchor"] = means.detach().clone()
-
-    @torch.no_grad()
-    def _constrain_surface_anchored_gs(self, params, state: Dict[str, Any]) -> None:
-        anchors = state.get("surface_anchor")
-        if not self.surface_anchor_constraint:
-            return
-        if anchors is None:
-            raise RuntimeError("call set_surface_anchors() before training")
-        means = params["means"]
-        if anchors.shape != means.shape:
-            raise RuntimeError(
-                "surface_anchor and means must have identical shapes, got "
-                f"{tuple(anchors.shape)} and {tuple(means.shape)}"
-            )
-        offset = means - anchors
-        distance = offset.norm(dim=-1, keepdim=True)
-        ratio = torch.clamp(
-            self.surface_anchor_max_distance / distance.clamp_min(1e-12),
-            max=1.0,
-        )
-        means.copy_(anchors + offset * ratio)
 
     def _update_state(self, params, state, info, packed: bool = False):
         super()._update_state(params, state, info, packed=packed)
@@ -236,11 +205,6 @@ class TextureDefaultStrategy(DefaultStrategy):
             and step % self.reset_every >= self.pause_refine_after_reset
         )
         super().step_post_backward(*args, **kwargs)
-        params = kwargs.get("params")
-        if params is None and args:
-            params = args[0]
-        if state is not None and params is not None:
-            self._constrain_surface_anchored_gs(params, state)
         if did_refine and state is not None:
             for key in (
                 "texture_info",
