@@ -147,7 +147,7 @@ if run_stage partition; then
 fi
 
 if run_stage blocks; then
-    case "${PGSR_LOSS:-1}" in
+    case "${PGSR_LOSS:-0}" in
         1) pgsr_flag=--pgsr_loss ;;
         0) pgsr_flag=--no-pgsr_loss ;;
         *) echo "PGSR_LOSS must be 0 or 1" >&2; exit 2 ;;

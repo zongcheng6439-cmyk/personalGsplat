@@ -38,7 +38,8 @@ opacity gets an extra gradient free_space_opacity_lambda * a * (1 - a) so they f
 become MCMC donors and stop covering the surfaces behind them. GSs outside the
 point bounding box are never flagged.
 
-Enable the isolated PGSR geometry losses with ``--pgsr-loss``. Plane normals
+Enable the isolated PGSR geometry losses with ``--pgsr-loss`` (off by default
+since the 2026-12-08 block ablation: no gain on parking01_full, ~24% slower). Plane normals
 and camera-to-plane distances are rendered per pixel through gsplat
 ``extra_signals`` (one additional rasterization on PGSR steps), divided into
 the unbiased ray-plane depth, then supervised by PGSR's single-view normal
@@ -149,7 +150,7 @@ class Config(base.Config):
     # plus a multi-view homography NCC that reuses the NCC module with the
     # rendered planes instead of PCA-fitted ones. To remove this block,
     # delete these fields, the pgsr_geom import, and the marked Runner methods.
-    pgsr_loss: bool = True
+    pgsr_loss: bool = False
     pgsr_sv_lambda: float = 0.015
     pgsr_mv_lambda: float = 0.15
     pgsr_start_iter: int = 5_000

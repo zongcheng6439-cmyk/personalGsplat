@@ -574,8 +574,8 @@ def parse_args():
     parser.add_argument("--texture_weight", type=float, default=2.0)
     parser.add_argument("--grad_weight", type=float, default=1.0)
     parser.add_argument(
-        "--pgsr_loss", action=argparse.BooleanOptionalAction, default=True,
-        help="Enable PGSR normal supervision and rendered-plane NCC",
+        "--pgsr_loss", action=argparse.BooleanOptionalAction, default=False,
+        help="Enable PGSR normal supervision and rendered-plane NCC (default off)",
     )
     parser.add_argument("--pgsr_sv_lambda", type=float, default=0.015,
                         help="Single-view normal weight; 0 keeps only PGSR NCC")
