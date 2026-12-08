@@ -46,7 +46,6 @@ L_{rgb}=(1-\lambda_{ssim})L_1+\lambda_{ssim}L_{ssim},
 
 - opacity regularization：由 `opacity_reg` 控制；
 - scale regularization：由 `scale_reg` 控制；
-- needle/large-scale regularization：由 `needle_scale_reg` 控制，同时惩罚最大轴超过 `needle_scale_max`，以及最大轴与中间轴之比超过 `needle_scale_ratio`；
 - LiDAR depth loss：由 `depth_loss` 控制。
 
 当前 MCMC 和 Texture MCMC 的命令入口默认使用：
@@ -54,8 +53,7 @@ L_{rgb}=(1-\lambda_{ssim})L_1+\lambda_{ssim}L_{ssim},
 - `init_opa=0.5`；
 - `init_scale=0.1`；
 - `opacity_reg=0.01`；
-- `scale_reg=0.01`；
-- `needle_scale_reg=0.01`。
+- `scale_reg=0.01`。
 
 这些属于训练器配置，不是 MCMC 策略内部的 relocate 规则。
 
@@ -279,7 +277,7 @@ lutu `parking01_section`（15k 步，1/8 留出，种子 42，199 万初始点�
 H1j 的中心点图里笔画位置已经正确，挡字的是笔画周边 3.7–5.5 cm、opacity 0.86–1.00 的背景 GS。一个尺度为 s 的 GS 渲染范围约 3s，所以离笔画 d 以内的 GS 尺度要不超过约 d/3 才盖不到笔画。
 
 - 每次 refine 快照纹理分数时，扩张前的分数另存为 `state["gs_texture_core"]`，`>= 1` 的 GS 是笔画本身。
-- `strategy.texture_dilate_scale_max`（H1k）：只因扩张被标记的周边 GS 三轴都截到该值，一刀切。
+- `strategy.texture_dilate_scale_max`（H1k）：只因扩张被标记的周边 GS 三轴都截到该值，一刀切。已被 stroke-dist 上限取代，2026-12-08 删除。
 - `strategy.stroke_dist_scale_slope` / `stroke_dist_scale_min`（H1m / H1n）：每次 refine 用 CPU `cKDTree` 查每个非笔画 GS 到最近笔画 GS 的距离 d，三轴上限为 `clamp(slope * d, stroke_dist_scale_min, anchor_voxel_size)`，再与训练器的 `anchor_scale_max_ratio` 上限取小。relocate/add 后和 `hard_scale_cap` 每步都生效。笔画 GS 仍用 4.8/4.9 的分轴上限。
 
 同上条件（199 万 GS，cap 不变）：
@@ -399,7 +397,6 @@ L_{knn\_plane}=\operatorname{mean}
 | `strategy.texture_skip_voxel_balance` | `False` | 高纹理 GS 不参与体素平衡，见 4.9 |
 | `strategy.keeper_min_opacity` | `0`（关闭） | 低于该 opacity 的 keeper 可被 relocate，见 4.9；lutu 用 `0.005` |
 | `hard_scale_cap` | `False` | 每步对全部 GS 硬截断尺度，见 4.9 |
-| `strategy.texture_dilate_scale_max` | `0`（关闭） | 只因扩张被标记的周边 GS 三轴上限（m），见 4.10 |
 | `strategy.stroke_dist_scale_slope` | `0`（关闭） | 非笔画 GS 尺度上限随到笔画距离线性增长的斜率，见 4.10；lutu 推荐 `0.25` |
 | `strategy.stroke_dist_scale_min` | `0.01` | 上述上限的下限（m） |
 | `plane_normal_step_ratio` | `1.0` | 平面 GS 法向步长缩放，只加快面内移动；lutu 配 `means_lr 4.8e-5` 用 `0.33` |
@@ -461,7 +458,7 @@ L_{knn\_plane}=\operatorname{mean}
 - 普通 means 梯度没有硬投影，位置约束只在 add、relocate 和 active noise 后执行；
 - anchor ID 始终继承 donor，不会因普通优化越过 voxel 而自动重新匹配；
 - Texture score 当前除以 top-K 命中次数，而不是 `sum(render_weight)`，其含义是平均加权贡献，不是严格的条件期望；
-- `depth_loss`、needle loss 等基础损失是否生效取决于训练命令，不能仅凭策略类名判断。
+- `depth_loss` 等基础损失是否生效取决于训练命令，不能仅凭策略类名判断。
 
 ## 9. 对照源码
 

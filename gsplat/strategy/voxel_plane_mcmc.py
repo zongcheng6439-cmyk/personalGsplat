@@ -101,10 +101,6 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
     # rings) of a voxel holding a high-texture GS, so the background around
     # strokes cannot cover them with large opaque discs. 0 disables it.
     texture_dilate_voxels: int = 0
-    # Cap ALL axes (m) of GSs flagged only by the dilation ring (not high-texture
-    # themselves), so stroke neighbours stay small and cannot spread over strokes.
-    # 0 disables it; the ring then shares the stroke caps.
-    texture_dilate_scale_max: float = 0.0
     # Distance-linear cap for non-stroke GSs: all axes <= clamp(slope * d,
     # stroke_dist_scale_min, voxel cap), where d is the distance (m) to the
     # nearest stroke GS (gs_texture_core >= 1), refreshed every refine.
@@ -193,8 +189,6 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
             raise ValueError("donor_voxel_balance must be non-negative")
         if self.stroke_dist_scale_slope < 0 or self.stroke_dist_scale_min <= 0:
             raise ValueError("stroke_dist_scale_slope must be >= 0 and stroke_dist_scale_min > 0")
-        if self.texture_dilate_scale_max < 0:
-            raise ValueError("texture_dilate_scale_max must be non-negative")
         if self.texture_minor_scale_max < 0:
             raise ValueError("texture_minor_scale_max must be non-negative")
         if not 0 < self.split_tangent_scale <= 1:
@@ -611,15 +605,6 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
                     f"{c.quantile(0.9) * 100:.1f} cm"
                 )
 
-    def _ring_ids(self, state: Dict[str, Any], ids: Tensor) -> Tensor:
-        """Subset of ids flagged by the dilation ring only (needs gs_texture_core)."""
-        core = state.get("gs_texture_core")
-        texture = state.get("gs_texture")
-        if self.texture_dilate_scale_max <= 0 or core is None or texture is None:
-            return ids[:0]
-        ids = ids[ids < min(len(core), len(texture))]
-        return ids[(texture[ids] >= 1) & (core[ids] < 1)]
-
     @torch.no_grad()
     def _dilate_texture(
         self, state: Dict[str, Any], means: Tensor | None = None
@@ -774,11 +759,6 @@ class VoxelPlaneMCMCStrategy(TextureMCMCStrategy):
                     params["scales"][fine] = params["scales"][fine].clamp_max(
                         log_major
                     )
-            ring = self._ring_ids(state, known)
-            if ring.numel():
-                params["scales"][ring] = params["scales"][ring].clamp_max(
-                    math.log(min(self.texture_dilate_scale_max, self.anchor_voxel_size))
-                )
         anchor_ids = state["anchor_ids"][indices]
         indices = indices[state["anchor_is_plane"][anchor_ids]]
         if indices.numel() == 0:

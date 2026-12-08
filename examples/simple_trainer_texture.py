@@ -265,9 +265,6 @@ class Config:
     # Scale regularization
     scale_reg: float = 0.0
     # Penalize oversized and needle-like Gaussians with one loss switch.
-    needle_scale_reg: float = 0.0
-    needle_scale_max: float = 0.1
-    needle_scale_ratio: float = 3.0
 
     # Enable camera optimization.
     pose_opt: bool = False
@@ -1310,20 +1307,6 @@ class Runner:
                 loss += cfg.opacity_reg * opacity_reg_loss(self.splats["opacities"])
             if cfg.scale_reg > 0.0:
                 loss += cfg.scale_reg * scale_reg_loss(self.splats["scales"])
-            if cfg.needle_scale_reg > 0.0:
-                log_scales = self.splats["scales"].sort(dim=-1).values
-                large = torch.relu(
-                    log_scales[:, 2] - math.log(cfg.needle_scale_max)
-                )
-                needle = torch.relu(
-                    log_scales[:, 2]
-                    - log_scales[:, 1]
-                    - math.log(cfg.needle_scale_ratio)
-                )
-                needle_scale_loss = cfg.needle_scale_reg * (
-                    large.square() + needle.square()
-                ).mean()
-                loss += needle_scale_loss
 
             extra_loss = self.extra_training_loss(
                 info,
@@ -1347,8 +1330,6 @@ class Runner:
                     f"depth loss={depthloss.item():.6f}| "
                     f"depth weight={depth_weight:.4f}| "
                 )
-            if cfg.needle_scale_reg > 0.0:
-                desc += f"needle scale={needle_scale_loss.item():.6f}| "
             if cfg.pose_opt and cfg.pose_noise:
                 # monitor the pose error if we inject noise
                 pose_err = F.l1_loss(camtoworlds_gt, camtoworlds)
