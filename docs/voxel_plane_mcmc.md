@@ -253,7 +253,7 @@ H1f（体素平衡 + 切向分裂）之后的诊断：41% 的 GS opacity ≤ 0.0
 | 开关 | 作用 |
 |---|---|
 | `strategy.texture_minor_scale_max` | 高纹理 GS 分轴限尺度：最长轴 ≤ `texture_scale_max`，其余轴 ≤ 本值，允许顺笔画的长条 |
-| `hard_scale_cap`（训练器） | 每次 scales 优化器 step 后，对全部 GS 按 5.1 的分轴上限硬截断，平面 GS 的最短轴再截到 `plane_s3_max` |
+| `hard_scale_cap`（训练器） | 每次 scales 优化器 step 后，对全部 GS 按 5.1 的分轴上限硬截断，平面 GS 的最短轴再截到 `plane_s3_max`。开启时 `anchor_scale_lambda` / `plane_scale_lambda` 不再注册（`examples/scale_soft_caps.py`），因为截断后没有超限的轴可惩罚 |
 | `strategy.split_major_only` | 切向分裂改用 relocation 前的尺度（避免和 `compute_relocation` 重复缩小），只缩最长轴，donor 与新 GS 沿最长轴 ±0.5σ 对称错开 |
 | `strategy.live_voxel_balance` | 体素平衡只数 opacity > `min_opacity` 的 GS，体素按当前 means 计算；4.8 的周边扩张也改按当前 means |
 | `strategy.texture_skip_voxel_balance` | `gs_texture ≥ 1` 的 GS（含扩张后的邻域）不除以体素计数，让笔画能堆密 |
@@ -387,8 +387,8 @@ L_{knn\_plane}=\operatorname{mean}
 | `anchor_normal_lambda` | `0.1` | anchor normal 梯度权重 |
 | `knn_plane_lambda` | `0.1` | KNN 平面位置梯度权重 |
 | `knn_normal_lambda` | `1.0` | KNN 法向梯度权重 |
-| `plane_scale_lambda` | `0.01` | 平面第三轴超限梯度权重 |
-| `anchor_scale_lambda` | `0.02` | 所有 GS 大轴超限梯度权重 |
+| `plane_scale_lambda` | `0.01` | 平面第三轴超限梯度权重；仅 `hard_scale_cap=False` 时生效 |
+| `anchor_scale_lambda` | `0.02` | 所有 GS 大轴超限梯度权重；仅 `hard_scale_cap=False` 时生效 |
 | `strategy.texture_scale_max` | `0`（关闭） | 高纹理 GS 的尺度上限（m），见 4.8；lutu 实验用 `0.02` |
 | `strategy.texture_dilate_voxels` | `0`（关闭） | 高纹理标记向外扩的 voxel 圈数，见 4.8 |
 | `strategy.texture_minor_scale_max` | `0`（关闭） | 高纹理 GS 非最长轴的上限（m），见 4.9；lutu 用 `0.012` |

@@ -72,6 +72,7 @@ from gsplat.distributed import cli
 from gsplat.strategy.plane_mcmc import PlaneMCMCStrategy
 from gsplat.strategy.voxel_plane_mcmc import VoxelPlaneMCMCStrategy, shortest_axis
 from gsplat.utils import normalized_quat_to_rotmat
+import scale_soft_caps
 import simple_trainer_texture as base
 
 
@@ -137,6 +138,8 @@ class Config(base.Config):
     anchor_scale_lambda: float = 0.02
     # Enforce per-GS/per-axis scale upper bounds directly after each scales
     # optimizer step so weak soft-loss gradients cannot let discs blow up.
+    # When False, anchor_scale_lambda / plane_scale_lambda (scale_soft_caps.py)
+    # are the only scale constraint.
     hard_scale_cap: bool = False
     # Scale the along-normal part of each optimizer step of planar-anchor GSs
     # by this ratio, so a larger means_lr only speeds up in-plane motion
@@ -461,13 +464,14 @@ class Runner(base.Runner):
         self.optimizers["means"].register_step_pre_hook(
             self._add_knn_plane_gradients
         )
-        self.optimizers["scales"].register_step_pre_hook(
-            self._add_anchor_scale_gradient
-        )
         if self.cfg.hard_scale_cap:
             self.optimizers["scales"].register_step_post_hook(
                 self._clamp_scales_post_step
             )
+        else:
+            # The hard clamp leaves nothing above the caps for the soft
+            # penalties to act on, so they only run without it.
+            scale_soft_caps.register_soft_scale_caps(self)
         if self.cfg.plane_normal_step_ratio < 1:
             self.optimizers["means"].register_step_pre_hook(self._save_means)
             self.optimizers["means"].register_step_post_hook(self._damp_normal_step)
@@ -506,33 +510,6 @@ class Runner(base.Runner):
         along = (step * normals).sum(-1, keepdim=True)
         means[planar] -= (1.0 - self.cfg.plane_normal_step_ratio) * along * normals
 
-    def _per_axis_log_max(self, scales: torch.Tensor, max_scale: float) -> torch.Tensor:
-        log_max = torch.full_like(scales, math.log(max_scale))
-        gs_texture = self.strategy_state.get("gs_texture")
-        fine_max = self.cfg.strategy.texture_scale_max
-        if fine_max > 0 and gs_texture is not None:
-            n_known = min(len(gs_texture), len(scales))
-            fine = torch.where(gs_texture[:n_known] >= 1)[0]
-            if fine.numel():
-                log_major = math.log(min(fine_max, max_scale))
-                minor_max = getattr(self.cfg.strategy, "texture_minor_scale_max", 0.0)
-                if minor_max > 0:
-                    log_minor = math.log(min(minor_max, fine_max, max_scale))
-                    fine_s = scales[fine]
-                    major = fine_s.argmax(dim=-1, keepdim=True)
-                    cap = torch.full_like(fine_s, log_minor)
-                    cap.scatter_(1, major, log_major)
-                    log_max[fine] = cap
-                else:
-                    log_max[fine] = log_major
-        stroke_cap = self.strategy_state.get("gs_stroke_cap")
-        if stroke_cap is not None:
-            n = min(len(stroke_cap), len(scales))
-            log_max[:n] = torch.minimum(
-                log_max[:n], stroke_cap[:n, None].clamp_max(max_scale).log()
-            )
-        return log_max
-
     @torch.no_grad()
     def _clamp_scales_post_step(self, optimizer, args, kwargs):
         del optimizer, args, kwargs
@@ -543,7 +520,14 @@ class Runner(base.Runner):
             self.cfg.anchor_scale_max_ratio
             * self.cfg.strategy.anchor_voxel_size
         )
-        log_max = self._per_axis_log_max(scales, max_scale)
+        log_max = scale_soft_caps.per_axis_log_max(
+            scales,
+            max_scale,
+            self.strategy_state.get("gs_texture"),
+            self.cfg.strategy.texture_scale_max,
+            getattr(self.cfg.strategy, "texture_minor_scale_max", 0.0),
+            self.strategy_state.get("gs_stroke_cap"),
+        )
         scales.clamp_max_(log_max)
         anchor_ids = self.strategy_state.get("anchor_ids")
         if anchor_ids is not None and len(anchor_ids) == len(scales):
@@ -553,66 +537,6 @@ class Runner(base.Runner):
                 scales[planar, axis] = scales[planar, axis].clamp_max(
                     math.log(self.cfg.plane_s3_max)
                 )
-
-    def _add_anchor_scale_gradient(self, optimizer, args, kwargs):
-        del optimizer, args, kwargs
-        self._geometry_loss_values["plane_scale"] = float("nan")
-        self._geometry_loss_values["anchor_scale"] = float("nan")
-        self._geometry_loss_values["large_scale_gs"] = -1
-        anchor_ids = self.strategy_state["anchor_ids"]
-        scales = self.splats["scales"]
-        if scales.grad is None:
-            return
-        if scales.numel() == 0:
-            self._geometry_loss_values["plane_scale"] = 0.0
-            self._geometry_loss_values["anchor_scale"] = 0.0
-            self._geometry_loss_values["large_scale_gs"] = 0
-            return
-
-        max_scale = (
-            self.cfg.anchor_scale_max_ratio
-            * self.cfg.strategy.anchor_voxel_size
-        )
-        # The voxel size is a global size reference, including GSs without anchors.
-        log_max = self._per_axis_log_max(scales.detach(), max_scale)
-        anchor_excess = F.relu(scales.detach() - log_max)
-        oversized_axes = anchor_excess.gt(0)
-        large_mask = oversized_axes.any(dim=-1)
-        large_count = int(large_mask.sum().item())
-        self._geometry_loss_values["large_scale_gs"] = large_count
-        if large_count:
-            large_excess = anchor_excess[oversized_axes]
-            self._geometry_loss_values["anchor_scale"] = (
-                large_excess.square().mean().item()
-            )
-            scales.grad[oversized_axes] += (
-                2.0
-                * self.cfg.anchor_scale_lambda
-                * large_excess
-                / large_excess.numel()
-            )
-        else:
-            self._geometry_loss_values["anchor_scale"] = 0.0
-
-        # All GSs retain the per-axis size limit above. Only planar
-        # anchors define an oriented normal (shortest) axis that should be kept thin.
-        plane_ids = torch.where(self.strategy_state["anchor_is_plane"][anchor_ids])[0]
-        self._geometry_loss_values["plane_scale"] = 0.0
-        if self.cfg.plane_scale_lambda > 0 and plane_ids.numel():
-            plane_axis = scales.detach()[plane_ids].argmin(-1)
-            plane_excess = F.relu(
-                scales.detach()[plane_ids, plane_axis]
-                - math.log(self.cfg.plane_s3_max)
-            )
-            self._geometry_loss_values["plane_scale"] = (
-                plane_excess.square().mean().item()
-            )
-            scales.grad[plane_ids, plane_axis] += (
-                2.0
-                * self.cfg.plane_scale_lambda
-                * plane_excess
-                / plane_ids.numel()
-            )
 
     def _add_anchor_normal_gradient(self, optimizer, args, kwargs):
         del optimizer, args, kwargs
@@ -641,10 +565,16 @@ class Runner(base.Runner):
             and step % self.cfg.tb_every == 0
         ):
             values = self._geometry_loss_values
+            if self.cfg.hard_scale_cap:
+                scale_str = "soft scale caps=off (hard_scale_cap) | "
+            else:
+                scale_str = (
+                    f"anchor_scale_loss={values.get('anchor_scale', float('nan')):.4f} | "
+                    f"large_scale_gs={values.get('large_scale_gs', -1)} | "
+                    f"plane_scale_loss={values.get('plane_scale', float('nan')):.4f} | "
+                )
             print(
-                f"Step {step}: anchor_scale_loss={values.get('anchor_scale', float('nan')):.4f} | "
-                f"large_scale_gs={values.get('large_scale_gs', -1)} | "
-                f"plane_scale_loss={values.get('plane_scale', float('nan')):.4f} | "
+                f"Step {step}: {scale_str}"
                 f"anchor_normal_loss={normal_loss.item():.4f} | "
                 f"knn_plane_loss={values.get('knn_plane', float('nan')):.4f} | "
                 f"knn_normal_loss={values.get('knn_normal', float('nan')):.4f}"
