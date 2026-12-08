@@ -76,7 +76,7 @@ d/(2\beta), & d<\beta,\\
 L_d=|f(d_{render})-f(d_{gt})|.
 \]
 
-在 `refine_stop_iter` 后，深度权重在 `depth_final_ramp_steps=3000` 步内由 0.01 增加到 `depth_lambda=0.05`。此时重点惩罚位于 LiDAR 表面前方、靠近相机的 floater：
+在 `refine_stop_iter` 后，深度权重在 `depth_final_ramp_steps=3000` 步内由 0.01 增加到 `depth_lambda=0.05`。训练器会把爬坡步数截到 `max_steps - refine_stop_iter`，所以权重总能在训练结束前爬到 `depth_lambda`；实际步数在启动时打印为 `depth weight ramp: ...`。此时重点惩罚位于 LiDAR 表面前方、靠近相机的 floater：
 
 \[
 L_d=\operatorname{ReLU}(-e)+w_b\operatorname{ReLU}(e),

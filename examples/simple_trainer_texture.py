@@ -534,6 +534,22 @@ class Runner:
         self.world_size = world_size
         self.device = f"{cfg.backend}:{local_rank}"
 
+        # Ramp the depth weight over at most the steps that remain after
+        # refinement stops, so the final weight is reached before training ends
+        # instead of being cut off by max_steps.
+        self._depth_ramp_steps = 1
+        if cfg.depth_loss:
+            remaining = cfg.max_steps - cfg.strategy.refine_stop_iter
+            self._depth_ramp_steps = max(
+                1, min(max(cfg.depth_final_ramp_steps, 1), remaining)
+            )
+            print(
+                f"depth weight ramp: {cfg.depth_refine_lambda} -> {cfg.depth_lambda} "
+                f"over {self._depth_ramp_steps} steps after "
+                f"refine_stop={cfg.strategy.refine_stop_iter} "
+                f"(configured {cfg.depth_final_ramp_steps}, remaining {remaining})"
+            )
+
         # Where to dump results.
         os.makedirs(cfg.result_dir, exist_ok=True)
 
@@ -1227,8 +1243,7 @@ class Runner:
                 if step >= refine_stop:
                     progress = min(
                         1.0,
-                        (step - refine_stop + 1)
-                        / max(cfg.depth_final_ramp_steps, 1),
+                        (step - refine_stop + 1) / self._depth_ramp_steps,
                     )
                     depth_weight = cfg.depth_refine_lambda + progress * (
                         cfg.depth_lambda - cfg.depth_refine_lambda

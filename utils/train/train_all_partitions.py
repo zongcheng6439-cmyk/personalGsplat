@@ -362,6 +362,8 @@ def skipped_block_result(
 
 def build_command(task: BlockTask, args, result_dir: Path) -> Tuple[List[str], int]:
     refine_every = max(1, round(task.image_count * 0.3))
+    # Upper bound only: the trainer clamps it to max_steps - refine_stop so
+    # the ramp always finishes before training ends.
     depth_final_ramp_steps = max(1, task.image_count * 4)
     max_steps = block_max_steps(task, args.steps_per_image)
     refine_stop = round(max_steps * args.refine_stop_ratio)
