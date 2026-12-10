@@ -318,6 +318,11 @@ class Config:
     # Depth compression transition in meters and late-stage back-surface weight.
     depth_warp_beta: float = 10.0
     depth_back_weight: float = 0.1
+    # Step at which the asymmetric (front-focused) depth loss switches on. Negative
+    # keeps the historical behaviour of starting it at strategy.refine_stop_iter,
+    # which leaves surfaces floating in front of LiDAR almost unpenalised during
+    # the whole refinement phase.
+    depth_front_focus_start_iter: int = -1
     # Dump information to tensorboard every this steps
     tb_every: int = 100
     # Save training images to tensorboard
@@ -528,6 +533,8 @@ class Runner:
             raise ValueError("depth_warp_beta must be positive")
         if not 0.0 <= cfg.depth_back_weight <= 1.0:
             raise ValueError("depth_back_weight must be in [0, 1]")
+        if cfg.depth_front_focus_start_iter < -1:
+            raise ValueError("depth_front_focus_start_iter must be -1 or non-negative")
         self.cfg = cfg
         self.world_rank = world_rank
         self.local_rank = local_rank
@@ -538,7 +545,10 @@ class Runner:
         # refinement stops, so the final weight is reached before training ends
         # instead of being cut off by max_steps.
         self._depth_ramp_steps = 1
+        self._depth_front_focus_start = cfg.strategy.refine_stop_iter
         if cfg.depth_loss:
+            if cfg.depth_front_focus_start_iter >= 0:
+                self._depth_front_focus_start = cfg.depth_front_focus_start_iter
             remaining = cfg.max_steps - cfg.strategy.refine_stop_iter
             self._depth_ramp_steps = max(
                 1, min(max(cfg.depth_final_ramp_steps, 1), remaining)
@@ -548,6 +558,11 @@ class Runner:
                 f"over {self._depth_ramp_steps} steps after "
                 f"refine_stop={cfg.strategy.refine_stop_iter} "
                 f"(configured {cfg.depth_final_ramp_steps}, remaining {remaining})"
+            )
+            print(
+                f"front-focused depth loss from step {self._depth_front_focus_start} "
+                f"(configured {cfg.depth_front_focus_start_iter}, "
+                f"-1 = strategy.refine_stop_iter)"
             )
 
         # Where to dump results.
@@ -1267,7 +1282,7 @@ class Runner:
                             depths_gt[valid_depth],
                             beta=cfg.depth_warp_beta,
                             back_weight=cfg.depth_back_weight,
-                            front_focused=step >= refine_stop,
+                            front_focused=step >= self._depth_front_focus_start,
                         )
                     else:
                         # Keep a differentiable zero when a batch has no valid depth.
@@ -1299,7 +1314,7 @@ class Runner:
                             depths_gt[valid_depth],
                             beta=cfg.depth_warp_beta,
                             back_weight=cfg.depth_back_weight,
-                            front_focused=step >= refine_stop,
+                            front_focused=step >= self._depth_front_focus_start,
                         )
                     else:
                         depthloss = sampled_depths.sum() * 0.0
